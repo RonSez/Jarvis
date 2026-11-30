@@ -126,12 +126,6 @@ private func eventually(_ condition: @MainActor () -> Bool) async -> Bool {
     return condition()
 }
 
-/// Lets the coordinator's event task process everything already emitted.
-@MainActor
-private func settle() async {
-    for _ in 0..<20 { await Task.yield() }
-    try? await Task.sleep(for: .milliseconds(20))
-}
 
 private let writeRequest = PermissionRequest(
     requestID: "req-w", toolName: "Write",
@@ -160,8 +154,7 @@ private let writeRequest = PermissionRequest(
         await h.voice("status")
         #expect(h.b.sent == ["status"])
         h.b.emit(.textDelta("All systems nominal, sir.\n\nDetail: x."), .turnFinished(isError: false, result: nil))
-        #expect(await eventually { h.speaker.spoken == ["All systems nominal, sir."] })
-        await settle()
+        #expect(await eventually { h.store.load().count == 2 })  // turnFinished processed (it saves)
         #expect(h.speaker.spoken == ["All systems nominal, sir."])
         #expect(h.coordinator.state == .speaking)
         h.speaker.drain()
@@ -176,8 +169,8 @@ private let writeRequest = PermissionRequest(
         h.speaker.drain()  // queue drained mid-stream
         #expect(h.coordinator.state == .thinking)
         h.b.emit(.textDelta("Second."), .turnFinished(isError: false, result: nil))
-        #expect(await eventually { h.speaker.spoken == ["First, sir.", "Second."] })
-        await settle()
+        #expect(await eventually { h.store.load().count == 2 })  // turnFinished processed (it saves)
+        #expect(h.speaker.spoken == ["First, sir.", "Second."])
         #expect(h.coordinator.state == .speaking)
         h.speaker.drain()
         #expect(h.coordinator.state == .idle)
@@ -271,8 +264,10 @@ private let writeRequest = PermissionRequest(
         let h = Harness(); defer { h.cleanup() }
         h.coordinator.sendText("hi")
         h.b.emit(.textDelta("Hi."), .turnFinished(isError: false, result: nil), .processExited(code: 0))
-        await settle()
-        #expect(h.coordinator.messages.map(\.role) == [.user, .jarvis])
+        // Events are handled in order: once this marker shows up, the exit has been handled.
+        h.b.emit(.turnFinished(isError: true, result: "marker"))
+        #expect(await eventually { h.coordinator.messages.last?.text == "marker" })
+        #expect(h.coordinator.messages.map(\.role) == [.user, .jarvis, .system])
         #expect(h.coordinator.state == .idle)
     }
 
@@ -294,6 +289,79 @@ private let writeRequest = PermissionRequest(
             #expect(h.coordinator.messages.last?.role == .system)
             #expect(h.coordinator.messages.last?.text == "Claude Code isn't signed in, sir. Run claude in Terminal and log in.")
         }
+    }
+
+    @Test func nonAuthErrorsMentioningLoginAreShownVerbatim() async {
+        for r in ["error in login.swift", "authentication module crashed"] {
+            let h = Harness(); defer { h.cleanup() }
+            h.coordinator.sendText("hi")
+            h.b.emit(.turnFinished(isError: true, result: r))
+            #expect(await eventually { h.coordinator.state == .idle })
+            #expect(h.coordinator.messages.last?.role == .system)
+            #expect(h.coordinator.messages.last?.text == r)
+        }
+    }
+
+    @Test func authErrorMarkers() async {
+        for r in ["authentication_error: bad key", "Invalid API key"] {
+            let h = Harness(); defer { h.cleanup() }
+            h.coordinator.sendText("hi")
+            h.b.emit(.turnFinished(isError: true, result: r))
+            #expect(await eventually { h.coordinator.state == .idle })
+            #expect(h.coordinator.messages.last?.text == "Claude Code isn't signed in, sir. Run claude in Terminal and log in.")
+        }
+    }
+
+    @Test func voiceTurnErrorSpeaksGenericLine() async {
+        let h = Harness(); defer { h.cleanup() }
+        await h.voice("status")
+        h.b.emit(.turnFinished(isError: true, result: "API Error: 529 overloaded_error {\"type\":\"error\"}"))
+        #expect(await eventually { !h.speaker.spoken.isEmpty })
+        #expect(h.speaker.spoken == ["Claude reported an error, sir. Details are in the chat."])
+        #expect(h.coordinator.messages.last?.text.hasPrefix("API Error: 529") == true)
+    }
+
+    @Test func voiceTurnSignInErrorSpoken() async {
+        let h = Harness(); defer { h.cleanup() }
+        await h.voice("status")
+        h.b.emit(.turnFinished(isError: true, result: "Not logged in · Please run /login"))
+        #expect(await eventually { !h.speaker.spoken.isEmpty })
+        #expect(h.speaker.spoken == ["Claude Code isn't signed in, sir. Run claude in Terminal and log in."])
+    }
+
+    @Test func voiceApprovalKeepsReplySpoken() async {
+        let h = Harness(); defer { h.cleanup() }
+        await h.voice("write a note")
+        h.b.emit(.permissionRequest(writeRequest))
+        #expect(await eventually { h.coordinator.pending != nil })
+        await h.voice("go ahead")
+        h.b.emit(.textDelta("Done, sir."), .turnFinished(isError: false, result: nil))
+        #expect(await eventually { h.speaker.spoken.last == "Done, sir." })
+    }
+
+    @Test func emptyTranscriptWhilePendingIsIgnored() async {
+        let h = Harness(); defer { h.cleanup() }
+        h.coordinator.sendText("write a note")
+        h.b.emit(.permissionRequest(writeRequest))
+        #expect(await eventually { h.coordinator.pending != nil })
+        let before = h.coordinator.messages
+        await h.voice("   ")
+        #expect(h.coordinator.pending != nil)
+        #expect(h.speaker.spoken == [])
+        #expect(h.b.responses == [])
+        #expect(h.b.sent == ["write a note"])
+        #expect(h.coordinator.messages == before)
+        #expect(h.coordinator.state == .thinking)  // the turn is still waiting on the answer
+    }
+
+    @Test func spokenAnswerAppearsInChat() async {
+        let h = Harness(); defer { h.cleanup() }
+        await h.voice("write a note")
+        h.b.emit(.permissionRequest(writeRequest))
+        #expect(await eventually { h.coordinator.pending != nil })
+        await h.voice("yes please")
+        #expect(h.coordinator.messages.last?.role == .user)
+        #expect(h.coordinator.messages.last?.text == "yes please")
     }
 
     @Test func interruptResultIsSilent() async {

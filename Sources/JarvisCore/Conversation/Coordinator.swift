@@ -32,7 +32,10 @@ public final class Coordinator {
     static let deniedLine = "I can't hear you, sir. Allow Microphone and Speech Recognition for Jarvis in System Settings › Privacy & Security."
     static let unavailableLine = "Speech recognition isn't available on this Mac, sir."
     static let reaskLine = "I didn't catch that, sir. Yes or no?"
-    private static let authMarkers = ["login", "log in", "not logged in", "invalid api key", "authentication"]
+    static let errorLine = "Claude reported an error, sir. Details are in the chat."
+    private static let authMarkers = [
+        "/login", "not logged in", "log in", "invalid api key", "authentication_error", "authentication failed",
+    ]
 
     private let brain: Brain?
     private let speaker: Speaker
@@ -78,7 +81,8 @@ public final class Coordinator {
     public func hotkeyDown() async {
         guard !recording else { return }
         if speaker.isSpeaking { speaker.stopAll() }  // stopAll does not fire onIdle; updateState below
-        turnIsVoice = false  // the user talked over the reply; show the rest without speaking it
+        // Talking over the reply mutes the rest of it, unless this press answers a confirmation.
+        if pending == nil { turnIsVoice = false }
         recording = true
         listenID += 1
         let id = listenID
@@ -105,6 +109,8 @@ public final class Coordinator {
         let text = await listener.stop().trimmingCharacters(in: .whitespacesAndNewlines)
         partialTranscript = ""
         if pending != nil {
+            guard !text.isEmpty else { return updateState() }  // nothing heard: keep waiting
+            append(.user, text)
             switch ConfirmationParser.parse(text) {
             case .yes: resolvePending(true)
             case .no: resolvePending(false)
@@ -214,7 +220,12 @@ public final class Coordinator {
         if isError, let result {  // isError with no result = interrupt or dropped queued send: silent
             let lower = result.lowercased()
             let auth = Self.authMarkers.contains { lower.contains($0) }
-            systemMessage(auth ? Self.signInLine : result, speak: voice)
+            if auth {
+                systemMessage(Self.signInLine, speak: voice)
+            } else {
+                systemMessage(result, speak: false)
+                if voice { speaker.enqueue(Self.errorLine) }
+            }
         } else {
             store.save(messages)
         }
