@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import JarvisCore
 
@@ -23,12 +24,55 @@ private final class RecordingFallback: FallbackVoice {
     func stop() { stopCount += 1 }
 }
 
+/// Records which sentences started synthesis.
+private final class StartRecordingSynth: Synth {
+    private let started = Mutex<[String]>([])
+    var startedTexts: [String] { started.withLock { $0 } }
+    func synthesize(_ text: String) async throws -> Data {
+        started.withLock { $0.append(text) }
+        return Data(text.utf8)
+    }
+}
+
 @MainActor
 private final class RecordingPlayer: AudioPlayer {
     var played: [String] = []
     var stopCount = 0
-    func play(_ data: Data) async { played.append(String(decoding: data, as: UTF8.self)) }
-    func stop() { stopCount += 1 }
+    /// Sentences whose audio "cannot be decoded".
+    var undecodable: Set<String> = []
+    /// When set, playback blocks until `release()`.
+    var holdPlayback = false
+    var isPlaying = false
+    private var held: CheckedContinuation<Void, Never>?
+
+    func play(_ data: Data) async -> Bool {
+        let text = String(decoding: data, as: UTF8.self)
+        if undecodable.contains(text) { return false }
+        played.append(text)
+        if holdPlayback {
+            isPlaying = true
+            await withCheckedContinuation { held = $0 }
+            isPlaying = false
+        }
+        return true
+    }
+
+    func release() {
+        held?.resume()
+        held = nil
+    }
+
+    func stop() {
+        stopCount += 1
+        release()
+    }
+}
+
+@MainActor
+private func waitUntil(_ condition: () -> Bool) async throws {
+    for _ in 0..<500 where !condition() {
+        try await Task.sleep(for: .milliseconds(5))
+    }
 }
 
 @MainActor
@@ -106,5 +150,41 @@ struct SpeechOutputTests {
         output.enqueue("New.")
         await waitForIdle(output)
         #expect(player.played == ["New."])
+    }
+
+    @Test func prefetchesSentenceEnqueuedDuringPlayback() async throws {
+        let synth = StartRecordingSynth()
+        let fallback = RecordingFallback()
+        let player = RecordingPlayer()
+        player.holdPlayback = true
+        let output = SpeechOutput(primary: synth, fallback: fallback, player: player)
+        output.enqueue("One.")
+        try await waitUntil { player.isPlaying }
+        #expect(player.isPlaying)
+
+        output.enqueue("Two.")
+        try await waitUntil { synth.startedTexts.contains("Two.") }
+        // Synthesis of "Two." started while "One." is still playing.
+        #expect(player.isPlaying)
+        #expect(player.played == ["One."])
+        #expect(synth.startedTexts == ["One.", "Two."])
+
+        player.holdPlayback = false
+        player.release()
+        await waitForIdle(output)
+        #expect(player.played == ["One.", "Two."])
+        #expect(synth.startedTexts == ["One.", "Two."])
+    }
+
+    @Test func undecodableAudioIsSpokenByFallback() async {
+        let fallback = RecordingFallback()
+        let player = RecordingPlayer()
+        player.undecodable = ["Bad."]
+        let output = SpeechOutput(primary: DelayedSynth(delay: .milliseconds(1)), fallback: fallback, player: player)
+        output.enqueue("Bad.")
+        output.enqueue("Good.")
+        await waitForIdle(output)
+        #expect(fallback.spoken == ["Bad."])
+        #expect(player.played == ["Good."])
     }
 }

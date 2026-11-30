@@ -12,13 +12,14 @@ public protocol FallbackVoice: AnyObject {
 /// Plays mp3 data. Internal seam so tests never produce real audio.
 @MainActor
 protocol AudioPlayer: AnyObject {
-    /// Returns when playback finishes or is stopped.
-    func play(_ data: Data) async
+    /// Returns when playback finishes or is stopped: true, or false if the audio could not be decoded or started.
+    func play(_ data: Data) async -> Bool
     func stop()
 }
 
 /// Serial sentence queue: plays primary-synth audio, prefetching the next sentence while one plays.
 /// If the primary throws or exceeds the timeout, that sentence and the rest of the turn use the fallback.
+/// Audio that cannot be decoded or played is spoken by the fallback for that sentence only.
 @MainActor
 public final class SpeechOutput: Speaker {
     public var onIdle: (@MainActor () -> Void)?
@@ -39,6 +40,7 @@ public final class SpeechOutput: Speaker {
     private var worker: Task<Void, Never>?
     private var generation = 0
     private var useFallbackForTurn = false
+    private var isPlaying = false
 
     public convenience init(primary: Synth, fallback: FallbackVoice) {
         self.init(primary: primary, fallback: fallback, player: SystemAudioPlayer())
@@ -54,6 +56,7 @@ public final class SpeechOutput: Speaker {
     public func enqueue(_ sentence: String) {
         queue.append(Item(text: sentence))
         isSpeaking = true
+        if isPlaying { prefetchNext() }
         if worker == nil {
             let generation = generation
             worker = Task { await self.run(generation: generation) }
@@ -70,6 +73,7 @@ public final class SpeechOutput: Speaker {
         queue.removeAll()
         useFallbackForTurn = false
         isSpeaking = false
+        isPlaying = false
         player.stop()
         fallback.stop()
     }
@@ -92,16 +96,24 @@ public final class SpeechOutput: Speaker {
                 await fallback.speak(item.text)
                 continue
             }
-            if !queue.isEmpty, queue[0].synthesis == nil {
-                queue[0].synthesis = startSynthesis(queue[0].text)
-            }
-            await player.play(audio)
+            prefetchNext()
+            isPlaying = true
+            let played = await player.play(audio)
+            isPlaying = false
+            guard generation == self.generation else { return }
+            if !played { await fallback.speak(item.text) }
         }
         guard generation == self.generation else { return }
         worker = nil
         useFallbackForTurn = false
         isSpeaking = false
         onIdle?()
+    }
+
+    /// Starts synthesis of the next queued sentence (unless the turn is on the fallback voice).
+    private func prefetchNext() {
+        guard !useFallbackForTurn, !queue.isEmpty, queue[0].synthesis == nil else { return }
+        queue[0].synthesis = startSynthesis(queue[0].text)
     }
 
     private func startSynthesis(_ text: String) -> Task<Data, Error> {
@@ -142,15 +154,19 @@ final class SystemAudioPlayer: NSObject, AudioPlayer, AVAudioPlayerDelegate {
     private var current: AVAudioPlayer?
     private var continuation: CheckedContinuation<Void, Never>?
 
-    func play(_ data: Data) async {
+    func play(_ data: Data) async -> Bool {
         stop()
-        guard let player = try? AVAudioPlayer(data: data, fileTypeHint: AVFileType.mp3.rawValue) else { return }
+        guard let player = try? AVAudioPlayer(data: data, fileTypeHint: AVFileType.mp3.rawValue) else { return false }
         player.delegate = self
         current = player
+        guard player.play() else {
+            current = nil
+            return false
+        }
         await withCheckedContinuation { continuation in
             self.continuation = continuation
-            if !player.play() { finish() }
         }
+        return true
     }
 
     func stop() {
