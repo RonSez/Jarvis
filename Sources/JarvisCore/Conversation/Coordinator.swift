@@ -69,11 +69,15 @@ public final class Coordinator {
         messages = store.load()
         attach(speaker)
         consumeEvents(of: brain)
+        if brain == nil && messages.last?.text != Self.setupLine {
+            systemMessage(Self.setupLine, speak: false)  // shown at launch, once
+        }
     }
 
     // MARK: Settings
 
-    /// Replaces the voice. Applies now if idle, otherwise when the next turn starts.
+    /// Replaces the voice. Applies now if idle, otherwise once Jarvis is idle again or at the start of
+    /// the next turn, whichever comes first, and never while the current voice is still speaking.
     public func setSpeaker(_ newSpeaker: Speaker) {
         if state == .idle {
             nextSpeaker = nil
@@ -94,7 +98,11 @@ public final class Coordinator {
     }
 
     private func attach(_ speaker: Speaker) {
-        speaker.onIdle = { [weak self] in self?.updateState() }
+        speaker.onIdle = { [weak self] in
+            guard let self else { return }
+            self.updateState()
+            if self.state == .idle { self.applyDeferredSpeaker() }
+        }
     }
 
     private func swapSpeaker(_ newSpeaker: Speaker) {
@@ -124,12 +132,17 @@ public final class Coordinator {
         }
     }
 
+    /// Applies a deferred voice change, but only once the current speaker is silent, so a reply
+    /// still playing is never cut off.
+    private func applyDeferredSpeaker() {
+        guard let newSpeaker = nextSpeaker, !speaker.isSpeaking else { return }
+        nextSpeaker = nil
+        swapSpeaker(newSpeaker)
+    }
+
     /// Applies settings changes deferred while a turn was running.
     private func applyDeferredSettings() {
-        if let newSpeaker = nextSpeaker {
-            nextSpeaker = nil
-            swapSpeaker(newSpeaker)
-        }
+        applyDeferredSpeaker()
         if let newBrain = nextBrain {
             nextBrain = nil
             swapBrain(newBrain)

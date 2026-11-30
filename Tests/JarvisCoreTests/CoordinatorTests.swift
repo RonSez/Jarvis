@@ -591,4 +591,51 @@ private let writeRequest = PermissionRequest(
         #expect(h.coordinator.messages.last?.text.contains("isn't set up") == true)
         #expect(h.b.sent == [])
     }
+
+    @Test func deferredSpeakerWaitsForSpeechToFinish() async {
+        let h = Harness(); defer { h.cleanup() }
+        await h.voice("status")
+        h.b.emit(.textDelta("Still talking, sir."), .turnFinished(isError: false, result: nil))
+        #expect(await eventually { h.coordinator.state == .speaking && h.store.load().count == 2 })
+        let next = FakeSpeaker()
+        h.coordinator.setSpeaker(next)  // deferred: speech is playing
+        h.coordinator.sendText("hi")  // a typed turn starts while the reply still plays
+        #expect(h.speaker.stopAllCalls == 0)  // not cut off
+        #expect(h.speaker.onIdle != nil)
+        h.speaker.drain()  // mid-turn: still no swap
+        #expect(h.speaker.onIdle != nil)
+        h.b.emit(.textDelta("Hello."), .turnFinished(isError: false, result: nil))
+        #expect(await eventually { h.coordinator.state == .idle && h.coordinator.messages.last?.text == "Hello." })
+        await h.voice("again")
+        h.b.emit(.textDelta("New voice, sir."), .turnFinished(isError: false, result: nil))
+        #expect(await eventually { next.spoken == ["New voice, sir."] })
+        #expect(h.speaker.spoken == ["Still talking, sir."])
+        #expect(h.speaker.stopAllCalls == 1)  // only the swap at the next turn, on a silent speaker
+    }
+
+    @Test func deferredSpeakerAppliesWhenSpeechEnds() async {
+        let h = Harness(); defer { h.cleanup() }
+        await h.voice("status")
+        h.b.emit(.textDelta("Talking, sir."), .turnFinished(isError: false, result: nil))
+        #expect(await eventually { h.coordinator.state == .speaking && h.store.load().count == 2 })
+        let next = FakeSpeaker()
+        h.coordinator.setSpeaker(next)
+        #expect(h.speaker.onIdle != nil)
+        h.speaker.drain()
+        #expect(h.coordinator.state == .idle)
+        #expect(h.speaker.onIdle == nil)  // swapped as soon as Jarvis went idle
+        #expect(next.onIdle != nil)
+        #expect(h.speaker.stopAllCalls == 1)  // the swap's stopAll on an already silent speaker
+    }
+
+    @Test func notInstalledShowsSetupAtLaunchOnce() async {
+        let h = Harness(installed: false); defer { h.cleanup() }
+        #expect(h.coordinator.messages.map(\.text) == ["Claude Code isn't set up, sir. Install it and sign in. See README."])
+        #expect(h.coordinator.messages.last?.role == .system)
+        #expect(h.speaker.spoken == [])
+        let relaunched = Coordinator(brain: nil, speaker: FakeSpeaker(), listener: FakeListener(), store: h.store)
+        #expect(relaunched.messages.count == 1)  // not duplicated on the next launch
+        let installed = Coordinator(brain: FakeBrain(), speaker: FakeSpeaker(), listener: FakeListener(), store: h.store)
+        #expect(installed.messages.count == 1)
+    }
 }

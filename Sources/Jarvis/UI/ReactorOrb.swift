@@ -3,13 +3,15 @@ import SwiftUI
 
 /// Three concentric glowing rings whose motion shows what Jarvis is doing.
 /// Idle breathes slowly, listening pulses faster (and grows with `level`, 0…1), thinking spins an
-/// arc, speaking ripples outward.
+/// arc, speaking ripples outward. Frame rate is capped (15 fps idle, 30 fps otherwise) to keep an
+/// always-on menu-bar app cheap; `paused` freezes it entirely.
 struct ReactorOrb: View {
     let state: JarvisState
     var level: Double? = nil
+    var paused = false
 
     var body: some View {
-        TimelineView(.animation) { timeline in
+        TimelineView(.animation(minimumInterval: state == .idle ? 1.0 / 15 : 1.0 / 30, paused: paused)) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate
             Canvas { context, size in
                 draw(in: &context, size: size, t: t)

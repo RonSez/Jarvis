@@ -9,7 +9,9 @@ struct HUDView: View {
 
     var body: some View {
         HStack(spacing: 14) {
-            ReactorOrb(state: coordinator.state).frame(width: 56, height: 56)
+            // Idle only while fading out or hidden: no need to animate.
+            ReactorOrb(state: coordinator.state, paused: coordinator.state == .idle)
+                .frame(width: 56, height: 56)
             VStack(alignment: .leading, spacing: 6) {
                 Text(Self.label(coordinator.state)).themeHeader()
                 if let pending = coordinator.pending {
@@ -110,11 +112,10 @@ final class HUDController {
     }
 
     private func show() {
-        if !shown {
-            shown = true
-            panel.placeOnMouseScreen()
-            panel.alphaValue = 0
-        }
+        guard !shown else { return }  // already up (or fading in)
+        shown = true
+        panel.placeOnMouseScreen()
+        panel.alphaValue = 0
         panel.orderFrontRegardless()
         NSAnimationContext.runAnimationGroup { $0.duration = 0.15; panel.animator().alphaValue = 1 }
     }

@@ -12,6 +12,10 @@ struct ChatView: View {
     let coordinator: Coordinator
     @StateObject private var input = ChatInput()
     @FocusState private var inputFocused: Bool
+    @Environment(\.appearsActive) private var appearsActive
+
+    /// Idle breathing stops while the window is in the background; activity still animates.
+    private var orbPaused: Bool { coordinator.state == .idle && !appearsActive }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -39,7 +43,7 @@ struct ChatView: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            ReactorOrb(state: coordinator.state).frame(width: 26, height: 26)
+            ReactorOrb(state: coordinator.state, paused: orbPaused).frame(width: 26, height: 26)
             Text("J.A.R.V.I.S.").themeHeader()
             Spacer()
             Button("New conversation") { coordinator.newConversation() }
@@ -69,7 +73,7 @@ struct ChatView: View {
 
     private var emptyState: some View {
         VStack(spacing: 14) {
-            ReactorOrb(state: coordinator.state).frame(width: 96, height: 96)
+            ReactorOrb(state: coordinator.state, paused: orbPaused).frame(width: 96, height: 96)
             Text("At your service, sir").themeHeader(Theme.accentDim)
         }
         .frame(maxWidth: .infinity)
