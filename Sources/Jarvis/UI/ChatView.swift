@@ -25,6 +25,8 @@ struct ChatView: View {
             if let pending = coordinator.pending {
                 ConfirmCard(
                     summary: pending.summary,
+                    detail: pending.detail,
+                    queued: coordinator.confirmations.count - 1,
                     onApprove: { coordinator.resolvePending(true) },
                     onDeny: { coordinator.resolvePending(false) })
                 .padding(.horizontal, 14)

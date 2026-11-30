@@ -3,7 +3,7 @@ import JarvisCore
 import Observation
 import SwiftUI
 
-/// Small floating readout for voice turns: orb, live transcript, pending question.
+/// Small floating readout for voice turns: orb, live transcript, pending question, system notice.
 struct HUDView: View {
     let coordinator: Coordinator
 
@@ -18,6 +18,11 @@ struct HUDView: View {
                     Text(pending.summary + " — yes or no?")
                         .foregroundStyle(Theme.danger)
                         .lineLimit(2)
+                } else if let notice = coordinator.hudNotice {
+                    Text(notice.text)
+                        .foregroundStyle(Theme.danger)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
                 } else if !coordinator.partialTranscript.isEmpty {
                     Text(coordinator.partialTranscript)
                         .foregroundStyle(Theme.text)
@@ -75,12 +80,16 @@ final class HUDPanel: NSPanel {
 }
 
 /// Shows the HUD while a voice turn is active and fades it out 1.5 s after Jarvis goes idle.
+/// A new system notice (mic denied, not signed in, …) shows it too, for at least 3 s.
 @MainActor
 final class HUDController {
     private let coordinator: Coordinator
     private let panel: HUDPanel
     private var hideTask: Task<Void, Never>?
     private var shown = false
+    private var lastNotice: HUDNotice?
+    private var noticeUntil = ContinuousClock.now
+    private static let noticeDuration: Duration = .seconds(3)
 
     init(coordinator: Coordinator) {
         self.coordinator = coordinator
@@ -97,14 +106,25 @@ final class HUDController {
     }
 
     private func update() {
+        let notice = coordinator.hudNotice
+        var freshNotice = false
+        if notice != lastNotice {
+            lastNotice = notice
+            if notice != nil {
+                noticeUntil = .now + Self.noticeDuration
+                freshNotice = true
+            }
+        }
         let active = coordinator.state != .idle && coordinator.isVoiceTurn
-        if active {
+        if active || freshNotice {
             hideTask?.cancel()
             hideTask = nil
             show()
-        } else if shown, hideTask == nil {
+        }
+        if !active, shown, hideTask == nil {
+            let delay = max(.seconds(1.5), noticeUntil - .now)
             hideTask = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(1.5))
+                try? await Task.sleep(for: delay)
                 guard !Task.isCancelled else { return }
                 self?.fadeOut()
             }

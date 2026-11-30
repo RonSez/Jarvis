@@ -5,26 +5,49 @@ public enum JarvisState: Equatable, Sendable { case idle, listening, thinking, s
 
 public struct PendingConfirmation: Equatable, Sendable {
     public let request: PermissionRequest
+    /// Short phrase for speech and the HUD.
     public let summary: String
+    /// The exact command / path / input, for the confirmation card.
+    public let detail: String
 
-    public init(request: PermissionRequest, summary: String) {
+    public init(request: PermissionRequest, summary: String, detail: String) {
         self.request = request
         self.summary = summary
+        self.detail = detail
     }
+
+    public init(_ request: PermissionRequest) {
+        self.init(request: request, summary: PermissionPolicy.summary(request),
+                  detail: PermissionPolicy.detail(request))
+    }
+}
+
+/// A system line (setup, sign-in, mic denied, …) produced during a voice interaction, for the HUD.
+public struct HUDNotice: Equatable, Sendable {
+    public let id = UUID()
+    public let text: String
 }
 
 /// Ties push-to-talk input, the Claude brain, speech output and the chat UI together.
 ///
-/// A turn starts when a message is sent and ends at `.turnFinished` / `.processExited`. Sends made
-/// while a turn is running pass straight to the brain (Claude Code queues them); their voice flag
-/// is queued and picked up when the next turn's first event arrives. `state` is always derived
-/// from the facts (recording, speaker busy, turn running) so it can never get stuck.
+/// Every send is answered by exactly one `.turnFinished` (verified against the CLI, see
+/// docs/superpowers/notes/claude-stream-protocol.md). Sends made while a turn is running pass
+/// straight to the brain (Claude Code queues them) and wait in `outstanding`; the next one becomes
+/// the current turn when the previous result arrives. If the CLI ever folds a queued send into the
+/// running turn, no further events come: after `queuedSendGrace` of silence the leftover entries
+/// are dropped, so settings changes waiting for idle can't be blocked forever.
+/// `state` is always derived from the facts (recording, speaker busy, sends outstanding).
 @MainActor @Observable
 public final class Coordinator {
     public private(set) var state: JarvisState = .idle
     public private(set) var messages: [ChatMessage]
     public private(set) var partialTranscript = ""
-    public private(set) var pending: PendingConfirmation?
+    /// Permission requests waiting for an answer, oldest first. Claude may ask several at once.
+    public private(set) var confirmations: [PendingConfirmation] = []
+    /// The request being asked about now (the card and spoken yes/no answer this one).
+    public var pending: PendingConfirmation? { confirmations.first }
+    /// Latest system line of the current voice interaction, shown on the HUD.
+    public private(set) var hudNotice: HUDNotice?
 
     static let setupLine = "Claude Code isn't set up, sir. Install it and sign in. See README."
     static let signInLine = "Claude Code isn't signed in, sir. Run claude in Terminal and log in."
@@ -34,7 +57,7 @@ public final class Coordinator {
     static let reaskLine = "I didn't catch that, sir. Yes or no?"
     static let errorLine = "Claude reported an error, sir. Details are in the chat."
     private static let authMarkers = [
-        "/login", "not logged in", "log in", "invalid api key", "authentication_error", "authentication failed",
+        "/login", "not logged in", "please log in", "invalid api key", "authentication_error", "authentication failed",
     ]
 
     /// True while push-to-talk is held or the current (or just-finished, still speaking) turn is a
@@ -48,21 +71,29 @@ public final class Coordinator {
 
     private var recording = false
     @ObservationIgnored private var listenID = 0
-    @ObservationIgnored private var turnActive = false
+    /// Voice flags of sends not yet answered by a result, oldest (the current turn) first.
+    @ObservationIgnored private var outstanding: [Bool] = []
+    private var turnActive: Bool { !outstanding.isEmpty }
     private var turnIsVoice = false
     /// Settings changes made mid-turn, applied when the next turn starts.
     @ObservationIgnored private var nextBrain: Brain??
     @ObservationIgnored private var nextSpeaker: Speaker?
     /// Bumped on every brain swap; events from a replaced brain's stream are ignored.
     @ObservationIgnored private var brainGeneration = 0
-    @ObservationIgnored private var queuedVoice: [Bool] = []
+    /// `newConversation()` calls whose `.conversationReset` marker hasn't arrived yet; events
+    /// are dropped meanwhile (they belong to the abandoned conversation).
+    @ObservationIgnored private var resetsOutstanding = 0
+    /// Counts handled events; lets the queued-send check see whether anything arrived.
+    @ObservationIgnored private var eventCount = 0
+    @ObservationIgnored private let queuedSendGrace: Duration
     @ObservationIgnored private var splitter = SentenceSplitter()
     @ObservationIgnored private var replyID: UUID?
-    @ObservationIgnored private var afterTool = false
 
     /// `brain == nil` means Claude Code is not installed.
-    public init(brain: Brain?, speaker: Speaker, listener: Listener, store: ChatStore) {
+    public init(brain: Brain?, speaker: Speaker, listener: Listener, store: ChatStore,
+                queuedSendGrace: Duration = .seconds(5)) {
         self.brain = brain
+        self.queuedSendGrace = queuedSendGrace
         self.speaker = speaker
         self.listener = listener
         self.store = store
@@ -89,7 +120,7 @@ public final class Coordinator {
 
     /// Replaces the brain (e.g. a different model). Applies now if idle, otherwise when the next turn starts.
     public func setBrain(_ newBrain: Brain?) {
-        if state == .idle && queuedVoice.isEmpty {
+        if state == .idle && !turnActive {
             nextBrain = nil
             swapBrain(newBrain)
         } else {
@@ -115,6 +146,7 @@ public final class Coordinator {
 
     private func swapBrain(_ newBrain: Brain?) {
         brain = newBrain
+        resetsOutstanding = 0  // the new brain's stream holds nothing stale
         consumeEvents(of: newBrain)
     }
 
@@ -165,6 +197,7 @@ public final class Coordinator {
         if speaker.isSpeaking { speaker.stopAll() }  // stopAll does not fire onIdle; updateState below
         // Talking over the reply mutes the rest of it, unless this press answers a confirmation.
         if pending == nil { turnIsVoice = false }
+        hudNotice = nil
         recording = true
         listenID += 1
         let id = listenID
@@ -178,7 +211,7 @@ public final class Coordinator {
         } catch {
             // May arrive after hotkeyUp already stopped the listener (released during a permission prompt).
             if listenID == id { recording = false }
-            systemMessage(Self.line(for: error), speak: false)
+            systemMessage(Self.line(for: error), speak: true)  // a voice user may not be looking
         }
         updateState()
     }
@@ -206,100 +239,123 @@ public final class Coordinator {
     }
 
     /// Answers the pending permission request (from the confirm card or a spoken yes/no).
+    /// Answers the oldest pending permission request; the next one (if any) is asked next.
     public func resolvePending(_ approve: Bool) {
         guard let request = pending?.request else { return }
-        pending = nil
+        confirmations.removeFirst()
         brain?.respond(to: request.requestID, with: approve
             ? .allow(updatedInput: request.input)
             : .deny(message: "User declined."))
+        if let next = pending, turnIsVoice { ask(next) }
         updateState()
     }
 
     public func newConversation() {
-        brain?.newConversation()  // drops queued sends without emitting events
+        if let brain {
+            brain.newConversation()  // drops queued sends; marks the end of stale events
+            resetsOutstanding += 1
+        }
         speaker.stopAll()
-        turnActive = false
-        queuedVoice = []
-        pending = nil
+        outstanding = []
+        confirmations = []
+        hudNotice = nil
         splitter = SentenceSplitter()
         replyID = nil
         messages = []
         store.save(messages)
         updateState()
+        if state == .idle { applyDeferredSettings() }
     }
 
     // MARK: Turns
 
     private func send(_ text: String, voice: Bool) {
-        if !turnActive && queuedVoice.isEmpty { applyDeferredSettings() }
+        if !turnActive { applyDeferredSettings() }
         guard let brain else { return systemMessage(Self.setupLine, speak: voice) }
         do {
             try brain.send(text)
         } catch {
             return systemMessage(Self.setupLine, speak: voice)
         }
-        if turnActive { queuedVoice.append(voice) } else { beginTurn(voice: voice) }
+        outstanding.append(voice)
+        if outstanding.count == 1 { beginTurn(voice: voice) }
         updateState()
     }
 
     private func beginTurn(voice: Bool) {
-        turnActive = true
         turnIsVoice = voice
+        if voice { hudNotice = nil }
         splitter = SentenceSplitter()
         replyID = nil
-        afterTool = false
     }
 
-    /// Events of a queued send start its turn implicitly.
+    /// Output with no send outstanding (e.g. after the queued-send check gave up on one) still
+    /// gets a turn, so its result ends it cleanly.
     private func ensureTurn() {
         guard !turnActive else { return }
-        beginTurn(voice: queuedVoice.isEmpty ? false : queuedVoice.removeFirst())
+        outstanding = [false]
+        beginTurn(voice: false)
+    }
+
+    private func ask(_ confirmation: PendingConfirmation) {
+        speaker.enqueue("\(confirmation.summary). Shall I proceed, sir?")
     }
 
     private func handle(_ event: ClaudeEvent) {
+        if case .conversationReset = event {
+            resetsOutstanding = max(0, resetsOutstanding - 1)
+            return
+        }
+        guard resetsOutstanding == 0 else { return }  // from the conversation that was just cleared
+        eventCount += 1
         switch event {
-        case .sessionStarted:
-            break  // re-sent every turn
+        case .sessionStarted, .conversationReset:
+            break  // sessionStarted is re-sent every turn
         case .textDelta(let text):
             ensureTurn()
             appendReply(text)
-            if turnIsVoice {
-                splitter.feed(afterTool ? " " + text : text).forEach(speaker.enqueue)
-            }
-            afterTool = false
+            if turnIsVoice { splitter.feed(text).forEach(speaker.enqueue) }
         case .toolUse(_, let name, _):
             ensureTurn()
             append(.tool, "Using \(name)…")
             replyID = nil
-            afterTool = true
+            // Speak what was said before the tool, then give the next text block its own spoken
+            // first paragraph (a blank line in the narration must not mute the answer).
+            if turnIsVoice { splitter.finish().forEach(speaker.enqueue) }
+            splitter = SentenceSplitter()
         case .permissionRequest(let request):
             ensureTurn()
             if !PermissionPolicy.needsConfirmation(request) {
                 brain?.respond(to: request.requestID, with: .allow(updatedInput: request.input))
             } else {
-                let summary = PermissionPolicy.summary(request)
-                pending = PendingConfirmation(request: request, summary: summary)
-                if turnIsVoice { speaker.enqueue("\(summary). Shall I proceed, sir?") }
+                let confirmation = PendingConfirmation(request)
+                confirmations.append(confirmation)
+                if confirmations.count == 1 && turnIsVoice { ask(confirmation) }
             }
         case .turnFinished(let isError, let result):
             finishTurn(isError: isError, result: result)
         case .processExited:
             if turnActive { systemMessage(Self.droppedLine, speak: turnIsVoice) }
-            turnActive = false
-            queuedVoice = []
-            pending = nil
+            outstanding = []
+            confirmations = []
             replyID = nil
         }
         updateState()
     }
 
     private func finishTurn(isError: Bool, result: String?) {
-        if !turnActive && !queuedVoice.isEmpty { ensureTurn() }  // a queued send that failed before any output
-        let voice = turnActive && turnIsVoice
+        ensureTurn()
+        let voice = turnIsVoice
         if voice { splitter.finish().forEach(speaker.enqueue) }
-        turnActive = false
-        pending = nil
+        outstanding.removeFirst()
+        confirmations = []
         replyID = nil
+        defer {
+            if let next = outstanding.first {
+                beginTurn(voice: next)
+                checkQueuedSendsArrive()
+            }
+        }
         if isError, let result {  // isError with no result = interrupt or dropped queued send: silent
             let lower = result.lowercased()
             let auth = Self.authMarkers.contains { lower.contains($0) }
@@ -307,10 +363,28 @@ public final class Coordinator {
                 systemMessage(Self.signInLine, speak: voice)
             } else {
                 systemMessage(result, speak: false)
-                if voice { speaker.enqueue(Self.errorLine) }
+                if voice {
+                    speaker.enqueue(Self.errorLine)
+                    hudNotice = HUDNotice(text: Self.errorLine)
+                }
             }
         } else {
             store.save(messages)
+        }
+    }
+
+    /// Self-healing for the "one send, one result" bookkeeping: if nothing at all arrives for
+    /// the next queued send within `queuedSendGrace`, assume the CLI answered it as part of the
+    /// previous turn and stop waiting for it.
+    private func checkQueuedSendsArrive() {
+        let mark = eventCount
+        let grace = queuedSendGrace
+        Task { [weak self] in
+            try? await Task.sleep(for: grace)
+            guard let self, self.eventCount == mark, self.turnActive else { return }
+            self.outstanding = []
+            self.replyID = nil
+            self.updateState()
         }
     }
 
@@ -338,7 +412,10 @@ public final class Coordinator {
 
     private func systemMessage(_ text: String, speak: Bool) {
         append(.system, text)
-        if speak { speaker.enqueue(text) }
+        if speak {
+            speaker.enqueue(text)
+            hudNotice = HUDNotice(text: text)
+        }
         store.save(messages)
         updateState()
     }

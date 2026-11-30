@@ -22,6 +22,9 @@ public enum ClaudeEvent: Equatable, Sendable {
     case turnFinished(isError: Bool, result: String?)
     /// Emitted by the bridge, never by the parser.
     case processExited(code: Int32)
+    /// Emitted by the bridge from `newConversation()`, after the old process can no longer emit.
+    /// Every event before it in the stream belongs to the abandoned conversation.
+    case conversationReset
 }
 
 public enum StreamParser {

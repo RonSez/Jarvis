@@ -89,7 +89,7 @@ final class AppModel: ObservableObject {
     /// nil when Claude Code isn't installed; the coordinator then explains how to set it up.
     private static func makeBrain(model: String) -> Brain? {
         guard let executable = ClaudeLocator.find() else { return nil }
-        return ClaudeBridge(executable: executable, model: model, workingDirectory: .homeDirectory)
+        return ClaudeBridge(executable: executable, model: model, workingDirectory: ClaudeBridge.workspaceDirectory())
     }
 
     private static func makeSpeaker(voice: String) -> Speaker {

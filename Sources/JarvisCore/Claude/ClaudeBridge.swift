@@ -86,12 +86,17 @@ public final class ClaudeBridge: Brain {
     }
 
     public func newConversation() {
-        defaults.removeObject(forKey: Self.sessionKey)
         pending.removeAll()
-        guard let process = running else { return }
-        process.stop()
-        running = nil
-        running = try? spawn()
+        running?.stop()  // after this returns the old process can't yield or store a session id
+        // Cleared only now, so the old process can't store its id again in between.
+        defaults.removeObject(forKey: Self.sessionKey)
+        if running != nil {
+            running = nil
+            running = try? spawn()
+        }
+        // Events already buffered in `events` came from the old conversation; this marks where
+        // they end so the consumer can drop them.
+        continuation.yield(.conversationReset)
     }
 
     // MARK: Configuration
@@ -100,6 +105,9 @@ public final class ClaudeBridge: Brain {
         var args = [
             "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--include-partial-messages", "--permission-prompt-tool", "stdio",
+            // Pinned so a `defaultMode` in the user's Claude Code settings (acceptEdits,
+            // bypassPermissions, …) can't skip Jarvis's confirmation.
+            "--permission-mode", "default",
             "--model", model,
             "--append-system-prompt", Persona.systemPrompt,
             "--allowedTools", "Read,Glob,Grep,WebSearch,WebFetch",
@@ -116,6 +124,20 @@ public final class ClaudeBridge: Brain {
         env["PATH"] = loginPath
         env["HOME"] = home.path
         return env
+    }
+
+    /// The dedicated working directory `~/Library/Application Support/Jarvis/workspace`, created
+    /// if needed. Running outside `$HOME` keeps `~/.claude/settings.local.json` (which Claude Code
+    /// reads as the project-local settings of whatever directory it runs in) from applying.
+    /// Falls back to a temporary directory if it can't be created.
+    public nonisolated static func workspaceDirectory(fileManager: FileManager = .default) -> URL {
+        let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL.homeDirectory.appending(path: "Library/Application Support")
+        let dir = base.appending(path: "Jarvis/workspace", directoryHint: .isDirectory)
+        if (try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)) != nil { return dir }
+        let tmp = fileManager.temporaryDirectory.appending(path: "Jarvis-workspace", directoryHint: .isDirectory)
+        try? fileManager.createDirectory(at: tmp, withIntermediateDirectories: true)
+        return tmp
     }
 
     public nonisolated static let fallbackPath =
@@ -375,13 +397,15 @@ private final class ClaudeProcess: Sendable {
         exited.wait()  // reaped by Foundation; terminationStatus is now valid
         // stdin is closed only from the main actor (stop/kill) or on dealloc, never here, so a
         // concurrent write can't land on a reused file descriptor.
-        let (stopped, superseded, sawInit) = state.withLock { ($0.stopped, $0.superseded, $0.sawInit) }
         let status = process.terminationStatus
-        if let resumeID, !stopped, !sawInit, process.terminationReason == .exit, status != 0 {
-            onFailedResume(resumeID)  // before the exit event, so a consumer's next send starts fresh
-        }
-        if !stopped && !superseded {
-            continuation.yield(.processExited(code: status))
+        let failedExit = process.terminationReason == .exit && status != 0
+        // Checked and yielded under the lock so nothing can be yielded once `stop()` has returned.
+        state.withLock { s in
+            guard !s.stopped else { return }
+            if let resumeID, !s.sawInit, failedExit {
+                onFailedResume(resumeID)  // before the exit event, so a consumer's next send starts fresh
+            }
+            if !s.superseded { continuation.yield(.processExited(code: status)) }
         }
     }
 
@@ -389,12 +413,20 @@ private final class ClaudeProcess: Sendable {
         var line = String(decoding: bytes, as: UTF8.self)
         if line.hasSuffix("\r") { line.removeLast() }
         guard !line.isEmpty, !isStopped else { return }
-        for event in StreamParser.parse(line: line) {
-            if case .sessionStarted(let id) = event {
-                state.withLock { $0.sawInit = true }
-                onSession(id)
+        let events = StreamParser.parse(line: line)
+        guard !events.isEmpty else { return }
+        // Re-checked under the lock: once `stop()` returns, this process yields nothing more (so
+        // `newConversation`'s reset marker really is the last word of the old conversation) and
+        // can't store its session id over the cleared one.
+        state.withLock { s in
+            guard !s.stopped else { return }
+            for event in events {
+                if case .sessionStarted(let id) = event {
+                    s.sawInit = true
+                    onSession(id)
+                }
+                continuation.yield(event)
             }
-            continuation.yield(event)
         }
     }
 }

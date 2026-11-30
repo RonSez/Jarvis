@@ -51,7 +51,8 @@ private func freshDefaults() -> UserDefaults {
         #expect(!plain.contains("--resume"))
         #expect(plain == [
             "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-            "--include-partial-messages", "--permission-prompt-tool", "stdio", "--model", "sonnet",
+            "--include-partial-messages", "--permission-prompt-tool", "stdio",
+            "--permission-mode", "default", "--model", "sonnet",
             "--append-system-prompt", Persona.systemPrompt, "--allowedTools", "Read,Glob,Grep,WebSearch,WebFetch",
         ])
         let resumed = ClaudeBridge.arguments(model: "sonnet", resume: "abc")
@@ -162,6 +163,33 @@ private func freshDefaults() -> UserDefaults {
         bridge.newConversation()
         try await Task.sleep(for: .milliseconds(300))
         #expect(!rec.events.contains { if case .processExited = $0 { true } else { false } })
+        #expect(rec.events.last == .conversationReset)
+    }
+
+    @Test func nothingFromTheOldProcessFollowsTheResetMarker() async throws {
+        let box = try Sandbox(); defer { box.cleanup() }
+        // Floods stdout with init lines once it gets input, so output is in flight at the reset.
+        let exe = try box.script("""
+        read line
+        while :; do echo '{"type":"system","subtype":"init","session_id":"old"}'; done
+        """)
+        let defaults = freshDefaults()
+        let bridge = ClaudeBridge(executable: exe, model: "sonnet", workingDirectory: box.dir, defaults: defaults)
+        let rec = EventRecorder(bridge.events)
+        try bridge.send("x")
+        #expect(await rec.waitFor { $0.count > 50 })
+        bridge.newConversation()
+        try await Task.sleep(for: .milliseconds(300))
+        let reset = try #require(rec.events.firstIndex(of: .conversationReset))
+        #expect(reset == rec.events.count - 1)
+        #expect(defaults.string(forKey: ClaudeBridge.sessionKey) == nil)  // not re-stored by stale output
+    }
+
+    @Test func workspaceDirectoryIsCreatedUnderApplicationSupport() {
+        let dir = ClaudeBridge.workspaceDirectory()
+        #expect(dir.path.hasSuffix("Application Support/Jarvis/workspace"))
+        var isDir: ObjCBool = false
+        #expect(FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir) && isDir.boolValue)
     }
 
     @Test func newConversationClearsSessionAndDropsResume() async throws {

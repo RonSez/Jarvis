@@ -18,6 +18,8 @@ final class FakeBrain: Brain {
     var interruptCalls = 0
     var newConversationCalls = 0
     var sendError: BrainError?
+    /// Like ClaudeBridge, `newConversation` marks the end of the old conversation's events.
+    var emitsReset = true
 
     init() {
         (events, continuation) = AsyncStream.makeStream(of: ClaudeEvent.self)
@@ -33,7 +35,10 @@ final class FakeBrain: Brain {
         responses.append(Response(id: requestID, decision: decision))
     }
     func interrupt() { interruptCalls += 1 }
-    func newConversation() { newConversationCalls += 1 }
+    func newConversation() {
+        newConversationCalls += 1
+        if emitsReset { continuation.yield(.conversationReset) }
+    }
 }
 
 @MainActor
@@ -96,13 +101,14 @@ private struct Harness {
     let store: ChatStore
     let coordinator: Coordinator
 
-    init(installed: Bool = true) {
+    init(installed: Bool = true, queuedSendGrace: Duration = .seconds(5)) {
         brain = installed ? FakeBrain() : nil
         url = FileManager.default.temporaryDirectory
             .appendingPathComponent("jarvis-coord-\(UUID().uuidString)")
             .appendingPathComponent("chat.json")
         store = ChatStore(fileURL: url)
-        coordinator = Coordinator(brain: brain, speaker: speaker, listener: listener, store: store)
+        coordinator = Coordinator(brain: brain, speaker: speaker, listener: listener, store: store,
+                                  queuedSendGrace: queuedSendGrace)
     }
 
     var b: FakeBrain { brain! }
@@ -191,8 +197,14 @@ private let writeRequest = PermissionRequest(
         await h.coordinator.hotkeyUp()
         #expect(h.coordinator.messages.last?.role == .system)
         #expect(h.coordinator.messages.last?.text.contains("System Settings") == true)
+        #expect(h.speaker.spoken == [Coordinator.deniedLine])  // a voice user may not be looking
+        #expect(h.coordinator.hudNotice?.text == Coordinator.deniedLine)
+        h.speaker.drain()
         #expect(h.coordinator.state == .idle)
         #expect(h.b.sent == [])
+        h.listener.startError = nil
+        await h.voice("hello")  // the next press clears the notice
+        #expect(h.coordinator.hudNotice == nil)
     }
 
     @Test func lateStartThrowAfterStopEndsIdleWithMessage() async {
@@ -208,6 +220,7 @@ private let writeRequest = PermissionRequest(
         await down.value
         #expect(h.coordinator.messages.last?.role == .system)
         #expect(h.coordinator.messages.last?.text.contains("System Settings") == true)
+        h.speaker.drain()
         #expect(h.coordinator.state == .idle)
         #expect(h.b.sent == [])
     }
@@ -239,6 +252,7 @@ private let writeRequest = PermissionRequest(
         #expect(h.coordinator.messages.last?.text.contains("isn't set up") == true)
         #expect(h.speaker.spoken.count == 1)
         #expect(h.speaker.spoken.first?.contains("isn't set up") == true)
+        #expect(h.coordinator.hudNotice?.text.contains("isn't set up") == true)
         h.speaker.drain()
         #expect(h.coordinator.state == .idle)
     }
@@ -292,7 +306,7 @@ private let writeRequest = PermissionRequest(
     }
 
     @Test func nonAuthErrorsMentioningLoginAreShownVerbatim() async {
-        for r in ["error in login.swift", "authentication module crashed"] {
+        for r in ["error in login.swift", "authentication module crashed", "Failed to log in to calendar"] {
             let h = Harness(); defer { h.cleanup() }
             h.coordinator.sendText("hi")
             h.b.emit(.turnFinished(isError: true, result: r))
@@ -637,5 +651,179 @@ private let writeRequest = PermissionRequest(
         #expect(relaunched.messages.count == 1)  // not duplicated on the next launch
         let installed = Coordinator(brain: FakeBrain(), speaker: FakeSpeaker(), listener: FakeListener(), store: h.store)
         #expect(installed.messages.count == 1)
+    }
+
+    // MARK: Final review fixes
+
+    private static let bashRequest = PermissionRequest(
+        requestID: "req-b", toolName: "Bash", input: .object(["command": .string("rm -rf /tmp/x")]))
+
+    @Test func staleEventsBufferedBeforeNewConversationAreDropped() async {
+        let h = Harness(); defer { h.cleanup() }
+        await h.voice("write a note")
+        // Already in the stream when "New conversation" is clicked.
+        h.b.emit(.textDelta("On it, sir. "), .permissionRequest(writeRequest))
+        h.coordinator.newConversation()
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(h.coordinator.state == .idle)
+        #expect(h.coordinator.messages.isEmpty)
+        #expect(h.coordinator.pending == nil)
+        await h.voice("hello")
+        h.b.emit(.textDelta("Hello, sir."), .turnFinished(isError: false, result: nil))
+        #expect(await eventually { h.speaker.spoken.contains("Hello, sir.") })
+        #expect(h.coordinator.messages.map(\.text) == ["hello", "Hello, sir."])
+    }
+
+    @Test func staleEventsBeforeResetMarkerAreDropped() async {
+        let h = Harness(); defer { h.cleanup() }
+        h.b.emitsReset = false
+        await h.voice("write a note")
+        h.coordinator.newConversation()
+        h.b.emit(.textDelta("stale"), .permissionRequest(writeRequest), .toolUse(id: "t", name: "Grep", input: .null))
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(h.coordinator.state == .idle)
+        #expect(h.coordinator.messages.isEmpty)
+        #expect(h.coordinator.pending == nil)
+        h.b.emit(.conversationReset)
+        await h.voice("hello")
+        #expect(h.coordinator.state == .thinking)  // a fresh turn, not a queued one
+        h.b.emit(.textDelta("Hello, sir."), .turnFinished(isError: false, result: nil))
+        #expect(await eventually { h.speaker.spoken == ["Hello, sir."] })
+        #expect(h.coordinator.messages.map(\.text) == ["hello", "Hello, sir."])
+    }
+
+    @Test func secondPermissionRequestWaitsForTheFirst() async {
+        let h = Harness(); defer { h.cleanup() }
+        await h.voice("do two things")
+        h.b.emit(.permissionRequest(writeRequest), .permissionRequest(Self.bashRequest))
+        #expect(await eventually { h.coordinator.confirmations.count == 2 })
+        #expect(h.coordinator.pending?.request == writeRequest)
+        #expect(h.speaker.spoken.filter { $0.contains("Shall I proceed") }.count == 1)
+        await h.voice("yes")
+        #expect(h.b.responses == [.init(id: "req-w", decision: .allow(updatedInput: writeRequest.input))])
+        #expect(h.coordinator.pending?.request == Self.bashRequest)
+        #expect(h.speaker.spoken.last == "run the command rm -rf /tmp/x. Shall I proceed, sir?")
+        await h.voice("no")
+        #expect(h.b.responses.last == .init(id: "req-b", decision: .deny(message: "User declined.")))
+        #expect(h.coordinator.pending == nil)
+        #expect(h.coordinator.confirmations.isEmpty)
+    }
+
+    @Test func cardQueueAdvancesSilentlyInTextTurns() async {
+        let h = Harness(); defer { h.cleanup() }
+        h.coordinator.sendText("do two things")
+        h.b.emit(.permissionRequest(writeRequest), .permissionRequest(Self.bashRequest))
+        #expect(await eventually { h.coordinator.confirmations.count == 2 })
+        h.coordinator.resolvePending(true)
+        #expect(h.coordinator.pending?.request == Self.bashRequest)
+        #expect(h.speaker.spoken == [])
+    }
+
+    @Test func turnEndClearsAllConfirmations() async {
+        for end in [ClaudeEvent.turnFinished(isError: false, result: nil), .processExited(code: 1)] {
+            let h = Harness(); defer { h.cleanup() }
+            h.coordinator.sendText("do two things")
+            h.b.emit(.permissionRequest(writeRequest), .permissionRequest(Self.bashRequest), end)
+            #expect(await eventually { h.coordinator.state == .idle })
+            #expect(h.coordinator.confirmations.isEmpty)
+        }
+        let h = Harness(); defer { h.cleanup() }
+        h.coordinator.sendText("do two things")
+        h.b.emit(.permissionRequest(writeRequest), .permissionRequest(Self.bashRequest))
+        #expect(await eventually { h.coordinator.confirmations.count == 2 })
+        h.coordinator.newConversation()
+        #expect(h.coordinator.confirmations.isEmpty)
+    }
+
+    @Test func pendingCarriesFullDetail() async {
+        let h = Harness(); defer { h.cleanup() }
+        h.coordinator.sendText("write a note")
+        h.b.emit(.permissionRequest(writeRequest))
+        #expect(await eventually { h.coordinator.pending != nil })
+        #expect(h.coordinator.pending?.summary == "write to notes.txt")
+        #expect(h.coordinator.pending?.detail == "/tmp/notes.txt")
+    }
+
+    @Test func answerAfterToolIsSpokenEvenIfNarrationHadBlankLine() async {
+        let h = Harness(); defer { h.cleanup() }
+        await h.voice("calendar")
+        h.b.emit(.textDelta("Let me check, sir.\n\nLooking at the calendar."),
+                 .toolUse(id: "t1", name: "mcp__cal__list_events", input: .null),
+                 .textDelta("You have two meetings, sir.\n\n- 10:00 Standup"),
+                 .turnFinished(isError: false, result: nil))
+        #expect(await eventually { h.store.load().count >= 2 })
+        #expect(h.speaker.spoken == ["Let me check, sir.", "You have two meetings, sir."])
+    }
+
+    @Test func unfinishedNarrationIsSpokenBeforeTool() async {
+        let h = Harness(); defer { h.cleanup() }
+        await h.voice("calendar")
+        h.b.emit(.textDelta("Checking your calendar"),
+                 .toolUse(id: "t1", name: "Grep", input: .null),
+                 .textDelta("Nothing today, sir."),
+                 .turnFinished(isError: false, result: nil))
+        #expect(await eventually { h.store.load().count >= 2 })
+        #expect(h.speaker.spoken == ["Checking your calendar", "Nothing today, sir."])
+    }
+
+    @Test func queuedVoiceSendIsSpokenAfterFirstResult() async {
+        let h = Harness(); defer { h.cleanup() }
+        h.coordinator.sendText("one")
+        await h.voice("two")
+        h.b.emit(.textDelta("First."), .turnFinished(isError: false, result: nil))
+        #expect(await eventually { h.coordinator.messages.contains { $0.text == "First." } })
+        #expect(h.coordinator.state == .thinking)  // "two" is being answered
+        h.b.emit(.textDelta("Second, sir."), .turnFinished(isError: false, result: nil))
+        #expect(await eventually { h.speaker.spoken == ["Second, sir."] })
+    }
+
+    @Test func queuedSendFoldedIntoEarlierTurnDoesNotBlockSettings() async {
+        let h = Harness(queuedSendGrace: .milliseconds(100)); defer { h.cleanup() }
+        h.coordinator.sendText("one")
+        h.coordinator.sendText("two")
+        let next = FakeBrain()
+        h.coordinator.setBrain(next)  // deferred: a turn is running
+        h.b.emit(.textDelta("Both."), .turnFinished(isError: false, result: nil))  // only one result
+        #expect(await eventually { h.coordinator.state == .idle })
+        h.coordinator.sendText("three")
+        #expect(next.sent == ["three"])
+    }
+
+    @Test func processExitClearsQueuedSends() async {
+        let h = Harness(); defer { h.cleanup() }
+        h.coordinator.sendText("one")
+        h.coordinator.sendText("two")
+        h.b.emit(.processExited(code: 1))
+        #expect(await eventually { h.coordinator.state == .idle })
+        let next = FakeBrain()
+        h.coordinator.setBrain(next)
+        h.coordinator.sendText("three")
+        #expect(next.sent == ["three"])
+    }
+
+    @Test func newConversationAppliesDeferredBrain() async {
+        let h = Harness(); defer { h.cleanup() }
+        h.coordinator.sendText("one")
+        h.coordinator.sendText("two")
+        let next = FakeBrain()
+        h.coordinator.setBrain(next)
+        h.coordinator.newConversation()
+        #expect(h.coordinator.state == .idle)
+        h.coordinator.sendText("three")
+        #expect(next.sent == ["three"])
+        next.emit(.textDelta("Hi."), .turnFinished(isError: false, result: nil))
+        #expect(await eventually { h.coordinator.messages.last?.text == "Hi." })
+    }
+
+    @Test func voiceSignInErrorShowsOnHUD() async {
+        let h = Harness(); defer { h.cleanup() }
+        await h.voice("hi")
+        h.b.emit(.turnFinished(isError: true, result: "Not logged in · Please run /login"))
+        #expect(await eventually { h.coordinator.hudNotice?.text == Coordinator.signInLine })
+        let t = Harness(); defer { t.cleanup() }
+        t.coordinator.sendText("hi")
+        t.b.emit(.turnFinished(isError: true, result: "Not logged in · Please run /login"))
+        #expect(await eventually { t.coordinator.state == .idle })
+        #expect(t.coordinator.hudNotice == nil)  // typed turns don't use the HUD
     }
 }

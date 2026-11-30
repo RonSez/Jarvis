@@ -20,19 +20,19 @@ Requires macOS 26. It builds with the Command Line Tools alone (`xcode-select --
    open /Applications/Jarvis.app
    ```
    The app lives in the menu bar (hexagon icon), not the Dock.
-4. **First use:** macOS asks for Microphone and Speech Recognition access the first time you talk. Allow both. If you denied them, re-enable Jarvis in System Settings › Privacy & Security.
+4. **First use:** macOS asks for Microphone and Speech Recognition access the first time you talk. Allow both. If you denied them, re-enable Jarvis in System Settings › Privacy & Security. Each rebuild with `scripts/bundle.sh` is signed ad hoc, so macOS treats it as a new app and asks for these permissions again.
 
 ## Use
 
 - **Talk:** hold **⌥Space**, speak, release. Press it while Jarvis is speaking to interrupt.
 - **Type:** menu bar › Open Jarvis.
-- **Approvals:** before actions such as writing files, Jarvis shows a card and asks aloud. Answer by clicking, or hold the shortcut and say "yes" or "no".
+- **Approvals:** before actions such as writing files, Jarvis shows a card with the exact command, path or input, and asks aloud. Answer by clicking, or hold the shortcut and say "yes" or "no".
 
 ## Settings
 
 Open them from menu bar › Settings… (⌘,):
 
-- **Push-to-talk:** click Record… and press the new shortcut. It must include ⌘, ⌥ or ⌃. Esc cancels.
+- **Push-to-talk:** click Record… and press the new shortcut. It must include ⌘, ⌥ or ⌃, and can't be a standard shortcut such as ⌘Q or ⌘C. Esc cancels.
 - **Voice:** Ryan (default), Thomas, or System.
 - **Model:** sonnet (default), opus, or haiku.
 - **Launch at login:** works best when the app is in /Applications.

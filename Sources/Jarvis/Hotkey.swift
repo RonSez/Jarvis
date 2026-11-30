@@ -161,6 +161,10 @@ final class ShortcutRecorder: ObservableObject {
             message = "Include ⌘, ⌥ or ⌃. Esc cancels."
             return true
         }
+        guard !shortcut.isReservedBySystem else {
+            message = "\(shortcut.displayString) is a standard macOS shortcut. Try another. Esc cancels."
+            return true
+        }
         message = nil
         finish()
         hotkey?.setShortcut(shortcut)

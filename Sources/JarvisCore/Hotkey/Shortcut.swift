@@ -24,6 +24,22 @@ public struct Shortcut: Codable, Equatable, Sendable {
     /// At least one of ⌃⌥⌘ (Shift alone would swallow ordinary typing).
     public var hasRequiredModifier: Bool { modifiers & UInt32(controlKey | optionKey | cmdKey) != 0 }
 
+    /// Standard shortcuts every app (or macOS itself) uses: ⌘Q, ⌘W, ⌘C, ⌘V, ⌘X, ⌘A, ⌘Z, ⌘S, ⌘N,
+    /// ⌘O, ⌘P, ⌘F, ⌘H, ⌘M, ⌘Tab and ⌘Space. Only ⌘ with no other modifier counts.
+    private static let systemKeyCodes: Set<Int> = [
+        kVK_ANSI_Q, kVK_ANSI_W, kVK_ANSI_C, kVK_ANSI_V, kVK_ANSI_X, kVK_ANSI_A, kVK_ANSI_Z, kVK_ANSI_S,
+        kVK_ANSI_N, kVK_ANSI_O, kVK_ANSI_P, kVK_ANSI_F, kVK_ANSI_H, kVK_ANSI_M, kVK_Tab, kVK_Space,
+    ]
+
+    /// True for a standard system shortcut (see `systemKeyCodes`) that must not be taken over.
+    /// Matches the physical key or, on non-US layouts, the typed letter.
+    public var isReservedBySystem: Bool {
+        guard modifiers & Self.relevantModifiers == UInt32(cmdKey) else { return false }
+        return Self.systemKeyCodes.contains(Int(keyCode)) || Self.systemLetters.contains(key.lowercased())
+    }
+
+    private static let systemLetters: Set<String> = ["q", "w", "c", "v", "x", "a", "z", "s", "n", "o", "p", "f", "h", "m"]
+
     /// e.g. "⌥Space", "⌃⇧K".
     public var displayString: String {
         var s = ""

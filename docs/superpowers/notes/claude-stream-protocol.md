@@ -132,6 +132,23 @@ Verified: after the first `result`, writing a second `user` line to the same std
 turn in the same process (new `system/init` with the same `session_id`, then events, then a second
 `result`). The process exits 0 only after stdin is closed.
 
+### Two sends before the first result (probe 2026-11-30, v2.1.332, `--model haiku`)
+
+Two `user` lines written back-to-back on stdin (`printf` both, before any output) with
+`--input-format stream-json --output-format stream-json --verbose --model haiku`:
+
+```
+system hook_started / hook_response
+system init          → assistant "one" → result success "one" (num_turns 1)
+system init          → assistant "two" → result success "two" (num_turns 1)
+```
+
+So **each send gets its own turn and its own `result`** (two sends → two results), and every
+turn starts with a fresh `system/init`. The coordinator relies on this ("one send → one result")
+but self-heals if a future CLI ever folds a queued message into the running turn: when a result
+leaves sends outstanding and nothing at all arrives within a few seconds, it drops them
+(`Coordinator.queuedSendGrace`). `processExited` and `newConversation()` also clear them.
+
 ## Interrupt
 
 Request (sent mid-stream, after the first `text_delta`):
@@ -167,6 +184,28 @@ Not needed for permissions. Response is `control_response` / `success` with keys
 same `session_id` in `init`/`result` and remembers the earlier turns (asked "what file did you
 create earlier?" → `probe2.txt`). Sessions are stored per working directory, so resume from the
 same `cwd`.
+
+## Permission mode and setting sources (probe 2026-11-30, v2.1.332)
+
+- `--help` lists `--permission-mode` choices `acceptEdits, auto, bypassPermissions, manual,
+  dontAsk, plan`; `default` is not listed but **is accepted** (init reports
+  `"permissionMode":"default"`). An unknown value fails fast with `error: option
+  '--permission-mode <mode>' argument 'bogus' is invalid`. Jarvis passes `--permission-mode default`
+  so a `defaultMode` in the user's settings can't skip `can_use_tool`.
+- `--setting-sources <user,project,local>` exists. With `--setting-sources project` (run from the
+  Jarvis workspace) the login still works (`apiKeySource: "none"`, normal result) but
+  **`mcp_servers` in `system/init` is empty**: the claude.ai connectors (Gmail, Calendar, Drive, …)
+  no longer load, and neither do user-enabled plugins. Without the flag init lists the
+  `claude.ai …` servers. Jarvis therefore does **not** pass `--setting-sources`; allow rules in
+  `~/.claude/settings.json` (user scope) still apply, a known residual risk.
+- Jarvis runs `claude` in `~/Library/Application Support/Jarvis/workspace`, not `$HOME`, so
+  `~/.claude/settings.local.json` / `~/.claude/settings.json` are not also read as the *project*
+  settings of the working directory.
+- Resuming a session id created under a different cwd (`$HOME`) from the workspace **works** on
+  this version (same `session_id`, normal reply). An unknown id prints
+  `No conversation found with session ID: …`, emits a `result` with
+  `"subtype":"error_during_execution","is_error":true`, no `system/init`, and exits 1; the
+  bridge's bad-resume recovery then forgets the id so the next send starts fresh.
 
 ## Environment note
 

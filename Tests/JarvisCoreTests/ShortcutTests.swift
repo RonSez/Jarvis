@@ -45,4 +45,20 @@ struct ShortcutTests {
         #expect(Shortcut.load(from: d) == s)
         #expect(Shortcut.load(from: d).displayString == "⌃⌥J")
     }
+
+    @Test func standardSystemShortcutsAreReserved() {
+        let cmd = UInt32(cmdKey)
+        let codes = [kVK_ANSI_Q, kVK_ANSI_W, kVK_ANSI_C, kVK_ANSI_V, kVK_ANSI_X, kVK_ANSI_A, kVK_ANSI_Z,
+                     kVK_ANSI_S, kVK_ANSI_N, kVK_ANSI_O, kVK_ANSI_P, kVK_ANSI_F, kVK_ANSI_H, kVK_ANSI_M,
+                     kVK_Tab, kVK_Space]
+        for code in codes {
+            #expect(Shortcut(keyCode: UInt32(code), modifiers: cmd).isReservedBySystem, "\(code)")
+        }
+        // Non-US layout: the letter typed counts even if the physical key differs.
+        #expect(Shortcut(keyCode: UInt32(kVK_ANSI_Q), modifiers: cmd, key: "a").isReservedBySystem)
+        #expect(!Shortcut(keyCode: UInt32(kVK_ANSI_J), modifiers: cmd, key: "j").isReservedBySystem)
+        #expect(!Shortcut(keyCode: UInt32(kVK_ANSI_Q), modifiers: cmd | UInt32(optionKey), key: "q").isReservedBySystem)
+        #expect(!Shortcut.pushToTalkDefault.isReservedBySystem)
+        #expect(!Shortcut(keyCode: UInt32(kVK_Space), modifiers: UInt32(controlKey)).isReservedBySystem)
+    }
 }
