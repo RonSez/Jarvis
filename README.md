@@ -19,13 +19,13 @@ Requires macOS 26. It builds with the Command Line Tools alone (`xcode-select --
    cp -R build/Jarvis.app /Applications/
    open /Applications/Jarvis.app
    ```
-   The app lives in the menu bar (hexagon icon), not the Dock.
+   Jarvis has a Dock icon (click it to open the chat) and a menu-bar icon (hexagon). To keep it in the Dock, right-click the icon › Options › Keep in Dock. To regenerate the icon: `swift scripts/make-icon.swift AppIcon.png`, then rebuild `Resources/AppIcon.icns` with `sips` + `iconutil`.
 4. **First use:** macOS asks for Microphone and Speech Recognition access the first time you talk. Allow both. If you denied them, re-enable Jarvis in System Settings › Privacy & Security. Each rebuild with `scripts/bundle.sh` is signed ad hoc, so macOS treats it as a new app and asks for these permissions again.
 
 ## Use
 
 - **Talk:** hold **⌥Space**, speak, release. Press it while Jarvis is speaking to interrupt.
-- **Type:** menu bar › Open Jarvis.
+- **Type:** click the Dock icon, or menu bar › Open Jarvis.
 - **Approvals:** before actions such as writing files, Jarvis shows a card with the exact command, path or input, and asks aloud. Answer by clicking, or hold the shortcut and say "yes" or "no".
 
 ## Settings

@@ -5,22 +5,52 @@ import SwiftUI
 
 @main
 struct JarvisApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var model = AppModel()
 
     var body: some Scene {
-        MenuBarExtra("Jarvis", systemImage: "circle.hexagongrid.circle") {
+        MenuBarExtra {
             MenuContent(coordinator: model.coordinator)
+        } label: {
+            MenuBarLabel()
         }
 
         Window("Jarvis", id: "chat") {
             ChatView(coordinator: model.coordinator)
         }
         .defaultSize(width: 520, height: 680)
-        .defaultLaunchBehavior(.suppressed)
 
         Settings {
             SettingsView(model: model)
         }
+    }
+}
+
+/// Clicking the Dock icon while no window is open brings the chat back.
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// Set by the always-visible menu-bar label, which has access to SwiftUI's openWindow action.
+    static var openChat: (() -> Void)?
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { Self.openChat?() }
+        return true
+    }
+}
+
+/// The menu-bar icon. It is on screen for the app's whole life, so it hands the
+/// openWindow action to the app delegate for Dock-icon clicks.
+private struct MenuBarLabel: View {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Image(systemName: "circle.hexagongrid.circle")
+            .onAppear {
+                AppDelegate.openChat = {
+                    openWindow(id: "chat")
+                    NSApp.activate()
+                }
+            }
     }
 }
 
