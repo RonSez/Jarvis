@@ -27,4 +27,17 @@ import Testing
         let m = PermissionPolicy.summary(req("mcp__claude_ai_Gmail__send_message"))
         #expect(m.contains("send message"))
     }
+
+    @Test func mutatingVerbInReadPrefixedMcpNeedsConfirmation() {
+        #expect(PermissionPolicy.needsConfirmation(req("mcp__x__get_and_delete")))
+        #expect(PermissionPolicy.needsConfirmation(req("mcp__x__fetchAndSend")))
+        #expect(!PermissionPolicy.needsConfirmation(req("mcp__x__getSettings")))
+    }
+
+    @Test func bashSummaryTruncated() {
+        let long = String(repeating: "a", count: 200)
+        let s = PermissionPolicy.summary(req("Bash", .object(["command": .string(long)])))
+        #expect(s.count < 120)
+        #expect(s.hasSuffix("…"))
+    }
 }

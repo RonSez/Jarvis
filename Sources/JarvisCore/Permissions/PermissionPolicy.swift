@@ -6,11 +6,30 @@ public enum PermissionPolicy {
     ]
     private static let readOnlyPrefixes = ["get", "list", "search", "read", "find", "query", "fetch"]
 
+    private static let mutatingVerbs: Set<String> = [
+        "delete", "remove", "send", "create", "update", "write", "move", "modify",
+        "set", "post", "add", "archive", "trash", "cancel",
+    ]
+
+    private static func words(of segment: String) -> [String] {
+        var spaced = ""
+        var prev: Character?
+        for ch in segment {
+            if let p = prev, p.isLowercase || p.isNumber, ch.isUppercase { spaced.append(" ") }
+            spaced.append(ch == "_" ? " " : ch)
+            prev = ch
+        }
+        return spaced.lowercased().split(separator: " ").map(String.init)
+    }
+
     public static func needsConfirmation(_ r: PermissionRequest) -> Bool {
         if autoAllowed.contains(r.toolName) { return false }
         if r.toolName.hasPrefix("mcp__") {
             let action = lastSegment(r.toolName).lowercased()
-            if readOnlyPrefixes.contains(where: { action.hasPrefix($0) }) { return false }
+            if readOnlyPrefixes.contains(where: { action.hasPrefix($0) }),
+               !words(of: lastSegment(r.toolName)).contains(where: { mutatingVerbs.contains($0) }) {
+                return false
+            }
         }
         return true
     }
@@ -19,7 +38,8 @@ public enum PermissionPolicy {
         let input = r.input
         switch r.toolName {
         case "Bash":
-            if let c = input["command"]?.stringValue { return "run the command \(c)" }
+            if let c = input["command"]?.stringValue { let short = c.count > 80 ? String(c.prefix(80)) + "…" : c
+                return "run the command \(short)" }
             return "run a shell command"
         case "Write", "Edit", "MultiEdit", "NotebookEdit":
             let verb = r.toolName == "Write" ? "write to" : "edit"

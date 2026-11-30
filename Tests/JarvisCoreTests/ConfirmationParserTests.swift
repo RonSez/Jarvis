@@ -19,4 +19,15 @@ import Testing
             #expect(ConfirmationParser.parse(p) == .unclear, "\(p)")
         }
     }
+
+    @Test func hedgedAndQuestionsNeverApprove() {
+        let phrases = ["yes but wait", "yes but hold on", "ok what is it doing", "sure, what does that do",
+                       "should I go ahead?", "can you confirm what it will delete", "do it later",
+                       "do it differently", "I wouldn't do it", "you shouldn't do it", "won't", "can't",
+                       "isn't", "didn't", "doesn't", "couldn't", "nah", "wait", "hold on", "later"]
+        for p in phrases {
+            #expect(ConfirmationParser.parse(p) != .yes, "\(p)")
+        }
+        #expect(ConfirmationParser.parse("nah") == .no)
+    }
 }
