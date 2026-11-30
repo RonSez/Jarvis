@@ -27,6 +27,7 @@ Requires macOS 26. It builds with the Command Line Tools alone (`xcode-select --
 - **Talk:** hold **⌥Space**, speak, release. Press it while Jarvis is speaking to interrupt.
 - **Type:** click the Dock icon, or menu bar › Open Jarvis.
 - **Approvals:** before actions such as writing files, Jarvis shows a card with the exact command, path or input, and asks aloud. Answer by clicking, or hold the shortcut and say "yes" or "no".
+- **Read-only shell commands run without asking:** simple commands such as `ls`, `cat`, `grep`, `find` (search options only), `du`, `mdfind` or `defaults read`, optionally joined with `|`, `;` or `&&`. Anything else, or any command using shell features the checker doesn't fully understand, still asks. The rules are in `Sources/JarvisCore/Permissions/ReadOnlyCommand.swift`.
 
 ## Settings
 

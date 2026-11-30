@@ -62,6 +62,10 @@ public enum PermissionPolicy {
 
     public static func needsConfirmation(_ r: PermissionRequest) -> Bool {
         if autoAllowed.contains(r.toolName) { return false }
+        if r.toolName == "Bash" {
+            guard let command = r.input["command"]?.stringValue else { return true }
+            return !ReadOnlyCommand.isReadOnly(command)
+        }
         if r.toolName.hasPrefix("mcp__") {
             let words = words(of: lastSegment(r.toolName))
             if let first = words.first,
