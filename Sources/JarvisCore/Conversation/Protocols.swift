@@ -10,3 +10,16 @@ public protocol Speaker: AnyObject {
     /// Fires when the queue drains after speaking.
     var onIdle: (@MainActor () -> Void)? { get set }
 }
+
+public enum ListenerError: Error, Equatable {
+    case micDenied, speechDenied, unavailable
+}
+
+/// Push-to-talk speech recognizer.
+@MainActor
+public protocol Listener: AnyObject {
+    /// Starts recording and transcribing. `onPartial` receives the running transcript.
+    func start(onPartial: @escaping @MainActor (String) -> Void) async throws
+    /// Stops recording and returns the final transcript ("" if nothing).
+    func stop() async -> String
+}
