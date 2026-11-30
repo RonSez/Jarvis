@@ -50,7 +50,10 @@ private struct MenuContent: View {
 @MainActor
 final class AppModel: ObservableObject {
     let coordinator: Coordinator
+    let hotkey = HotkeyManager()
     private let hud: HUDController
+    /// Hotkey calls run one after another, so a quick tap can't run hotkeyUp before hotkeyDown.
+    private var hotkeyChain: Task<Void, Never>?
 
     init() {
         let defaults = UserDefaults.standard
@@ -62,6 +65,17 @@ final class AppModel: ObservableObject {
             listener: SpeechInput(),
             store: ChatStore(fileURL: ChatStore.defaultURL))
         hud = HUDController(coordinator: coordinator)
+        hotkey.onKeyDown = { [weak self] in self?.enqueueHotkey { await $0.hotkeyDown() } }
+        hotkey.onKeyUp = { [weak self] in self?.enqueueHotkey { await $0.hotkeyUp() } }
+    }
+
+    private func enqueueHotkey(_ action: @escaping @MainActor (Coordinator) async -> Void) {
+        let previous = hotkeyChain
+        let coordinator = coordinator
+        hotkeyChain = Task {
+            await previous?.value
+            await action(coordinator)
+        }
     }
 
     func voiceChanged(_ voice: String) {

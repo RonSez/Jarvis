@@ -45,6 +45,7 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section {
+                ShortcutRecorderRow(hotkey: model.hotkey)
                 Picker("Voice", selection: $voice) {
                     ForEach(SettingsKey.voices, id: \.id) { Text($0.label).tag($0.id) }
                 }
