@@ -138,7 +138,11 @@ private func freshDefaults() -> UserDefaults {
         let bridge = ClaudeBridge(executable: exe, model: "sonnet", workingDirectory: box.dir, defaults: freshDefaults())
         let rec = EventRecorder(bridge.events)
         try bridge.send("hello")
-        bridge.respond(to: "r1", with: .deny(message: "no"))
+        bridge.respond(to: "r1", with: .deny(message: "no"))  // may be queued behind the send
+        let started = ContinuousClock.now + .seconds(10)
+        while box.read("stdin.txt").split(separator: "\n").count < 2, ContinuousClock.now < started {
+            try await Task.sleep(for: .milliseconds(20))
+        }
         bridge.interrupt()
         let deadline = ContinuousClock.now + .seconds(10)
         while box.read("stdin.txt").split(separator: "\n").count < 3, ContinuousClock.now < deadline {
@@ -205,6 +209,110 @@ private func freshDefaults() -> UserDefaults {
         let gone = ContinuousClock.now + .seconds(10)
         while kill(pid, 0) == 0, ContinuousClock.now < gone { try await Task.sleep(for: .milliseconds(20)) }
         #expect(kill(pid, 0) != 0)
+    }
+
+    @Test func loginPathProbeReturnsPathEvenIfBackgroundJobHoldsStdout() async throws {
+        let box = try Sandbox(); defer { box.cleanup() }
+        let shell = try box.script("""
+        (sleep 5) &
+        echo 'noise from profile'
+        echo '/x/bin:/y/bin'
+        """)
+        let start = ContinuousClock.now
+        let path = await ClaudeBridge.probeLoginPath(shell: shell, arguments: [], timeout: 3)
+        #expect(path == "/x/bin:/y/bin")
+        #expect(ContinuousClock.now - start < .seconds(2))
+    }
+
+    @Test func loginPathProbeTimesOut() async throws {
+        let box = try Sandbox(); defer { box.cleanup() }
+        let shell = try box.script("sleep 5")
+        let start = ContinuousClock.now
+        let path = await ClaudeBridge.probeLoginPath(shell: shell, arguments: [], timeout: 0.3)
+        #expect(path == nil)
+        #expect(ContinuousClock.now - start < .seconds(2))
+    }
+
+    @Test func sendDoesNotBlockOnSlowLoginPath() async throws {
+        let box = try Sandbox(); defer { box.cleanup() }
+        let exe = try box.script("""
+        read line
+        echo "{\\"type\\":\\"result\\",\\"is_error\\":false,\\"result\\":\\"$PATH\\"}"
+        """)
+        let bridge = ClaudeBridge(executable: exe, model: "sonnet", workingDirectory: box.dir,
+                                  defaults: freshDefaults(),
+                                  loginPath: { try? await Task.sleep(for: .milliseconds(500)); return "/slow/bin:/usr/bin:/bin" })
+        let rec = EventRecorder(bridge.events)
+        let start = ContinuousClock.now
+        try bridge.send("x")
+        #expect(ContinuousClock.now - start < .milliseconds(200))
+        #expect(await rec.waitFor { $0.contains(.turnFinished(isError: false, result: "/slow/bin:/usr/bin:/bin")) })
+    }
+
+    @Test func interruptWhileSendIsQueuedEndsTurnWithoutSpawning() async throws {
+        let box = try Sandbox(); defer { box.cleanup() }
+        let args = box.file("args.txt")
+        let exe = try box.script("echo started >> '\(args.path)'; read line")
+        let bridge = ClaudeBridge(executable: exe, model: "sonnet", workingDirectory: box.dir,
+                                  defaults: freshDefaults(),
+                                  loginPath: { try? await Task.sleep(for: .milliseconds(300)); return "/usr/bin:/bin" })
+        let rec = EventRecorder(bridge.events)
+        try bridge.send("x")
+        bridge.interrupt()
+        #expect(await rec.waitFor { $0.contains(.turnFinished(isError: true, result: nil)) })
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(box.read("args.txt").isEmpty)
+    }
+
+    @Test func supersededProcessExitIsNotReported() async throws {
+        let box = try Sandbox(); defer { box.cleanup() }
+        let count = box.file("count")
+        let exe = try box.script("""
+        echo x >> '\(count.path)'
+        if [ "$(wc -l < '\(count.path)' | tr -d ' ')" = "1" ]; then
+          exec 0<&-
+          sleep 1
+          exit 5
+        fi
+        read line
+        echo '{"type":"result","is_error":false,"result":"ok"}'
+        exit 0
+        """)
+        let bridge = ClaudeBridge(executable: exe, model: "sonnet", workingDirectory: box.dir, defaults: freshDefaults())
+        let rec = EventRecorder(bridge.events)
+        try bridge.send("first")
+        try await Task.sleep(for: .milliseconds(400))  // first child has closed its stdin; still alive
+        try bridge.send("second")                        // write fails -> superseded, respawned
+        #expect(await rec.waitFor { $0.contains(.processExited(code: 0)) })
+        try await Task.sleep(for: .milliseconds(1200))   // past the first child's exit
+        #expect(rec.events == [.turnFinished(isError: false, result: "ok"), .processExited(code: 0)])
+    }
+
+    @Test func failedResumeClearsSessionID() async throws {
+        let box = try Sandbox(); defer { box.cleanup() }
+        let args = box.file("args.txt")
+        let exe = try box.script("""
+        echo "$@" >> '\(args.path)'
+        case "$*" in *--resume*) exit 1 ;; esac
+        read line
+        echo '{"type":"system","subtype":"init","session_id":"s2"}'
+        echo '{"type":"result","is_error":false,"result":"ok"}'
+        exit 0
+        """)
+        let defaults = freshDefaults()
+        defaults.set("bad", forKey: "jarvis.sessionID")
+        let bridge = ClaudeBridge(executable: exe, model: "sonnet", workingDirectory: box.dir, defaults: defaults)
+        let rec = EventRecorder(bridge.events)
+        try bridge.send("x")
+        #expect(await rec.waitFor { $0.contains(.processExited(code: 1)) })
+        #expect(defaults.string(forKey: "jarvis.sessionID") == nil)
+        try bridge.send("y")
+        #expect(await rec.waitFor { $0.contains(.turnFinished(isError: false, result: "ok")) })
+        let invocations = box.read("args.txt").split(separator: "\n")
+        #expect(invocations.count == 2)
+        #expect(invocations.first?.contains("--resume bad") == true)
+        #expect(invocations.last?.contains("--resume") == false)
+        #expect(defaults.string(forKey: "jarvis.sessionID") == "s2")
     }
 
     @Test func sendThrowsNotInstalledForMissingExecutable() {

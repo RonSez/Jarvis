@@ -18,15 +18,27 @@ public final class ClaudeBridge: Brain {
     private let workingDirectory: URL
     private let defaults: UserDefaults
     private var running: ClaudeProcess?
+    /// The login-shell PATH once resolved; until then, sends are queued in `pending`.
+    private var loginPath: String?
+    private var pending: [String] = []
 
-    public init(executable: URL, model: String, workingDirectory: URL, defaults: UserDefaults = .standard) {
+    public convenience init(executable: URL, model: String, workingDirectory: URL, defaults: UserDefaults = .standard) {
+        self.init(executable: executable, model: model, workingDirectory: workingDirectory, defaults: defaults,
+                  loginPath: { await ClaudeBridge.sharedLoginPath() })
+    }
+
+    /// `loginPath` is resolved once, asynchronously, so the main actor never waits on the shell.
+    init(executable: URL, model: String, workingDirectory: URL, defaults: UserDefaults,
+         loginPath resolve: @escaping @Sendable () async -> String) {
         self.executable = executable
         self.model = model
         self.workingDirectory = workingDirectory
         self.defaults = defaults
         (events, continuation) = AsyncStream.makeStream(of: ClaudeEvent.self, bufferingPolicy: .unbounded)
-        // Warm the login-shell PATH off the main thread so the first `send` doesn't wait on zsh.
-        Task.detached(priority: .utility) { _ = ClaudeBridge.loginPath }
+        Task { [weak self] in
+            let path = await resolve()
+            self?.loginPathResolved(path)
+        }
     }
 
     isolated deinit {
@@ -38,27 +50,44 @@ public final class ClaudeBridge: Brain {
 
     public func send(_ text: String) throws {
         let line = ClaudeMessages.user(text)
-        if let process = running, process.isAlive {
-            if process.write(line) { return }
-            // A failed write means the process is gone or going; let its reader report the exit.
-            process.kill()
+        if let process = running {
+            if process.isAlive, process.write(line) { return }
+            // It's dead or its stdin is broken: replace it. Its exit, if not yet reported, would
+            // land after the new turn started and look like that turn's process dying, so drop it.
+            process.supersede()
         }
         running = nil
+        guard FileManager.default.isExecutableFile(atPath: executable.path) else { throw BrainError.notInstalled }
+        guard loginPath != nil else {
+            pending.append(line)  // flushed by loginPathResolved
+            return
+        }
         let process = try spawn()
         running = process
         _ = process.write(line)
     }
 
     public func respond(to requestID: String, with decision: PermissionDecision) {
+        if !pending.isEmpty {
+            pending.append(ClaudeMessages.controlResponse(requestID: requestID, decision: decision))
+            return
+        }
         writeIfAlive(ClaudeMessages.controlResponse(requestID: requestID, decision: decision))
     }
 
     public func interrupt() {
+        if !pending.isEmpty {
+            // The turn never reached claude; end it the way a real interrupt would.
+            pending.removeAll()
+            continuation.yield(.turnFinished(isError: true, result: nil))
+            return
+        }
         writeIfAlive(ClaudeMessages.interrupt(requestID: UUID().uuidString))
     }
 
     public func newConversation() {
         defaults.removeObject(forKey: Self.sessionKey)
+        pending.removeAll()
         guard let process = running else { return }
         process.stop()
         running = nil
@@ -89,25 +118,78 @@ public final class ClaudeBridge: Brain {
         return env
     }
 
-    /// The user's login-shell PATH, computed once.
-    public nonisolated static let loginPath: String = {
-        let fallback = "\(URL.homeDirectory.path)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        let shell = Process()
-        shell.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        shell.arguments = ["-lc", "echo $PATH"]
+    public nonisolated static let fallbackPath =
+        "\(URL.homeDirectory.path)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+    private nonisolated static let loginPathCache = Mutex<Task<String, Never>?>(nil)
+
+    /// The user's login-shell PATH (or `fallbackPath`), probed once per app run.
+    public nonisolated static func sharedLoginPath() async -> String {
+        let task = loginPathCache.withLock { cache in
+            if let cache { return cache }
+            let task = Task.detached(priority: .userInitiated) {
+                await probeLoginPath() ?? fallbackPath
+            }
+            cache = task
+            return task
+        }
+        return await task.value
+    }
+
+    /// Runs `shell arguments` (default `/bin/zsh -lc 'echo $PATH'`) on a background queue and
+    /// returns the last non-empty stdout line. Returns nil if the shell fails or doesn't exit
+    /// within `timeout` seconds (it is then killed). Doesn't wait for stdout EOF, so a profile's
+    /// background job holding stdout open can't stall it.
+    public nonisolated static func probeLoginPath(
+        shell: URL = URL(fileURLWithPath: "/bin/zsh"),
+        arguments: [String] = ["-lc", "echo $PATH"],
+        timeout: TimeInterval = 10
+    ) async -> String? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: probeLoginPathBlocking(shell: shell, arguments: arguments, timeout: timeout))
+            }
+        }
+    }
+
+    private nonisolated static func probeLoginPathBlocking(shell: URL, arguments: [String], timeout: TimeInterval) -> String? {
+        let process = Process()
+        process.executableURL = shell
+        process.arguments = arguments
         let out = Pipe()
-        shell.standardOutput = out
-        shell.standardError = FileHandle.nullDevice
-        shell.standardInput = FileHandle.nullDevice
-        let done = DispatchSemaphore(value: 0)
-        shell.terminationHandler = { _ in done.signal() }
-        do { try shell.run() } catch { return fallback }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        if done.wait(timeout: .now() + 10) == .timedOut { shell.terminate(); return fallback }
+        process.standardOutput = out
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+        do { try process.run() } catch { return nil }
+        try? out.fileHandleForWriting.close()
+        let reader = out.fileHandleForReading
+        defer { try? reader.close() }
+
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
+            kill(process.processIdentifier, SIGKILL)
+            return nil
+        }
+        guard process.terminationStatus == 0 else { return nil }
+        // The shell has exited, so everything it printed is already in the pipe: drain without
+        // blocking instead of waiting for an EOF that a lingering child might never send.
+        let fd = reader.fileDescriptor
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        var data = Data()
+        var chunk = [UInt8](repeating: 0, count: 16 * 1024)
+        while true {
+            let n = chunk.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+            if n < 0, errno == EINTR { continue }
+            guard n > 0 else { break }
+            data.append(contentsOf: chunk[0..<n])
+        }
         let path = String(decoding: data, as: UTF8.self)
-            .split(separator: "\n").last.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
-        return path.isEmpty || shell.terminationStatus != 0 ? fallback : path
-    }()
+            .split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .last { !$0.isEmpty }
+        return path
+    }
 
     // MARK: Private
 
@@ -116,20 +198,43 @@ public final class ClaudeBridge: Brain {
         if !process.write(line) { process.kill() }
     }
 
+    private func loginPathResolved(_ path: String) {
+        loginPath = path
+        guard !pending.isEmpty else { return }
+        let lines = pending
+        pending.removeAll()
+        do {
+            let process = try spawn()
+            running = process
+            for line in lines { _ = process.write(line) }
+        } catch {
+            // `send` already checked the executable, so this is a rare launch failure.
+            continuation.yield(.processExited(code: 127))
+        }
+    }
+
     private func spawn() throws -> ClaudeProcess {
         guard FileManager.default.isExecutableFile(atPath: executable.path) else { throw BrainError.notInstalled }
+        let loginPath = loginPath ?? Self.fallbackPath
         let resume = defaults.string(forKey: Self.sessionKey)
         nonisolated(unsafe) let defaults = defaults  // UserDefaults is thread-safe.
         do {
             return try ClaudeProcess.launch(
                 executable: executable,
                 arguments: Self.arguments(model: model, resume: resume),
+                resumeID: resume,
                 environment: Self.environment(
                     inherited: ProcessInfo.processInfo.environment,
-                    loginPath: Self.loginPath, home: .homeDirectory),
+                    loginPath: loginPath, home: .homeDirectory),
                 workingDirectory: workingDirectory,
                 continuation: continuation,
-                onSession: { id in defaults.set(id, forKey: ClaudeBridge.sessionKey) })
+                onSession: { id in defaults.set(id, forKey: ClaudeBridge.sessionKey) },
+                onFailedResume: { id in
+                    // A bad or expired id would fail every respawn; start fresh next time.
+                    if defaults.string(forKey: ClaudeBridge.sessionKey) == id {
+                        defaults.removeObject(forKey: ClaudeBridge.sessionKey)
+                    }
+                })
         } catch {
             throw BrainError.notInstalled
         }
@@ -140,28 +245,36 @@ public final class ClaudeBridge: Brain {
 private final class ClaudeProcess: Sendable {
     private struct State {
         var stopped = false      // stopped on purpose: drop further output and the exit event
+        var superseded = false   // replaced by a newer process: drop the exit event
         var writeFailed = false
+        var sawInit = false
     }
 
     private let process: Process
     private let stdin: FileHandle
     private let state = Mutex(State())
     private let continuation: AsyncStream<ClaudeEvent>.Continuation
+    private let resumeID: String?
     private let onSession: @Sendable (String) -> Void
+    private let onFailedResume: @Sendable (String) -> Void
 
-    private init(process: Process, stdin: FileHandle,
+    private init(process: Process, stdin: FileHandle, resumeID: String?,
                  continuation: AsyncStream<ClaudeEvent>.Continuation,
-                 onSession: @escaping @Sendable (String) -> Void) {
+                 onSession: @escaping @Sendable (String) -> Void,
+                 onFailedResume: @escaping @Sendable (String) -> Void) {
         self.process = process
         self.stdin = stdin
+        self.resumeID = resumeID
         self.continuation = continuation
         self.onSession = onSession
+        self.onFailedResume = onFailedResume
     }
 
-    static func launch(executable: URL, arguments: [String], environment: [String: String],
-                       workingDirectory: URL,
+    static func launch(executable: URL, arguments: [String], resumeID: String?,
+                       environment: [String: String], workingDirectory: URL,
                        continuation: AsyncStream<ClaudeEvent>.Continuation,
-                       onSession: @escaping @Sendable (String) -> Void) throws -> ClaudeProcess {
+                       onSession: @escaping @Sendable (String) -> Void,
+                       onFailedResume: @escaping @Sendable (String) -> Void) throws -> ClaudeProcess {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
@@ -187,8 +300,9 @@ private final class ClaudeProcess: Sendable {
         try? input.fileHandleForReading.close()
         try? output.fileHandleForWriting.close()
 
-        let child = ClaudeProcess(process: process, stdin: input.fileHandleForWriting,
-                                  continuation: continuation, onSession: onSession)
+        let child = ClaudeProcess(process: process, stdin: input.fileHandleForWriting, resumeID: resumeID,
+                                  continuation: continuation, onSession: onSession,
+                                  onFailedResume: onFailedResume)
         let reader = output.fileHandleForReading
         let thread = Thread { child.readLoop(reader, exited: exited) }
         thread.name = "ClaudeBridge.stdout"
@@ -219,6 +333,13 @@ private final class ClaudeProcess: Sendable {
 
     /// Ends the process as if it had died; its exit is still reported.
     func kill() { terminate() }
+
+    /// Marks the process as replaced and ends it. Remaining output is still delivered, but its
+    /// exit is not reported, so it can't be mistaken for the replacement's exit.
+    func supersede() {
+        state.withLock { $0.superseded = true }
+        terminate()
+    }
 
     private func terminate() {
         try? stdin.close()
@@ -254,8 +375,13 @@ private final class ClaudeProcess: Sendable {
         exited.wait()  // reaped by Foundation; terminationStatus is now valid
         // stdin is closed only from the main actor (stop/kill) or on dealloc, never here, so a
         // concurrent write can't land on a reused file descriptor.
-        if !isStopped {
-            continuation.yield(.processExited(code: process.terminationStatus))
+        let (stopped, superseded, sawInit) = state.withLock { ($0.stopped, $0.superseded, $0.sawInit) }
+        let status = process.terminationStatus
+        if let resumeID, !stopped, !sawInit, process.terminationReason == .exit, status != 0 {
+            onFailedResume(resumeID)  // before the exit event, so a consumer's next send starts fresh
+        }
+        if !stopped && !superseded {
+            continuation.yield(.processExited(code: status))
         }
     }
 
@@ -264,7 +390,10 @@ private final class ClaudeProcess: Sendable {
         if line.hasSuffix("\r") { line.removeLast() }
         guard !line.isEmpty, !isStopped else { return }
         for event in StreamParser.parse(line: line) {
-            if case .sessionStarted(let id) = event { onSession(id) }
+            if case .sessionStarted(let id) = event {
+                state.withLock { $0.sawInit = true }
+                onSession(id)
+            }
             continuation.yield(event)
         }
     }

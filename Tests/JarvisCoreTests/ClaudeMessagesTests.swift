@@ -40,4 +40,13 @@ private func decode(_ line: String) throws -> JSONValue {
         #expect(v["request_id"] == .string("int1"))
         #expect(v["request"]?["subtype"] == .string("interrupt"))
     }
+
+    @Test func userTextRoundTripsAsSingleLine() throws {
+        let text = "He said \"hi\"\nthen left. Caf\u{e9} \u{2014} \u{1F600} \\ /path\t."
+        let line = ClaudeMessages.user(text)
+        #expect(!line.contains("\n"))
+        #expect(!line.contains("\r"))
+        let v = try decode(line)
+        #expect(v["message"]?["content"] == .string(text))
+    }
 }
