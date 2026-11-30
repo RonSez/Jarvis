@@ -484,4 +484,111 @@ private let writeRequest = PermissionRequest(
         h.coordinator.sendText("two")
         #expect(h.b.sent == ["one", "two"])
     }
+
+    // MARK: HUD / settings
+
+    @Test func isVoiceTurnTracksVoiceInput() async {
+        let h = Harness(); defer { h.cleanup() }
+        #expect(!h.coordinator.isVoiceTurn)
+        h.listener.holdStart = true
+        let down = Task { await h.coordinator.hotkeyDown() }
+        #expect(await eventually { h.listener.isStartPending })
+        #expect(h.coordinator.isVoiceTurn)  // listening counts as a voice turn
+        h.listener.releaseStart()
+        await down.value
+        h.listener.transcript = "status"
+        await h.coordinator.hotkeyUp()
+        #expect(h.coordinator.state == .thinking)
+        #expect(h.coordinator.isVoiceTurn)
+        h.b.emit(.textDelta("Fine, sir."), .turnFinished(isError: false, result: nil))
+        #expect(await eventually { h.coordinator.state == .speaking })
+        #expect(h.coordinator.isVoiceTurn)
+        h.speaker.drain()
+        h.coordinator.sendText("hi")
+        #expect(h.coordinator.state == .thinking)
+        #expect(!h.coordinator.isVoiceTurn)
+    }
+
+    @Test func setSpeakerWhenIdleAppliesNow() async {
+        let h = Harness(); defer { h.cleanup() }
+        let next = FakeSpeaker()
+        h.coordinator.setSpeaker(next)
+        #expect(h.speaker.onIdle == nil)
+        await h.voice("status")
+        h.b.emit(.textDelta("Fine, sir."), .turnFinished(isError: false, result: nil))
+        #expect(await eventually { next.spoken == ["Fine, sir."] })
+        #expect(h.speaker.spoken == [])
+        #expect(h.coordinator.state == .speaking)
+        next.drain()
+        #expect(h.coordinator.state == .idle)
+    }
+
+    @Test func setSpeakerMidTurnAppliesAtNextTurn() async {
+        let h = Harness(); defer { h.cleanup() }
+        await h.voice("one")
+        let next = FakeSpeaker()
+        h.coordinator.setSpeaker(next)
+        h.b.emit(.textDelta("First, sir."), .turnFinished(isError: false, result: nil))
+        #expect(await eventually { h.speaker.spoken == ["First, sir."] })
+        h.speaker.drain()
+        #expect(h.coordinator.state == .idle)
+        await h.voice("two")
+        h.b.emit(.textDelta("Second, sir."), .turnFinished(isError: false, result: nil))
+        #expect(await eventually { next.spoken == ["Second, sir."] })
+        #expect(h.speaker.spoken == ["First, sir."])
+    }
+
+    @Test func setBrainWhenIdleAppliesNowAndIgnoresOldBrain() async {
+        let h = Harness(); defer { h.cleanup() }
+        let next = FakeBrain()
+        h.coordinator.setBrain(next)
+        h.coordinator.sendText("hi")
+        #expect(next.sent == ["hi"])
+        #expect(h.b.sent == [])
+        h.b.emit(.textDelta("stale"))  // the old brain's stream is no longer listened to
+        next.emit(.textDelta("Hello, sir."), .turnFinished(isError: false, result: nil))
+        #expect(await eventually { h.coordinator.state == .idle })
+        #expect(h.coordinator.messages.map(\.text) == ["hi", "Hello, sir."])  // handled exactly once
+    }
+
+    @Test func setBrainMidTurnAppliesAtNextTurn() async {
+        let h = Harness(); defer { h.cleanup() }
+        h.coordinator.sendText("write a note")
+        let next = FakeBrain()
+        h.coordinator.setBrain(next)
+        h.b.emit(.permissionRequest(writeRequest))
+        #expect(await eventually { h.coordinator.pending != nil })
+        h.coordinator.resolvePending(true)
+        #expect(h.b.responses.count == 1)  // the running turn keeps its brain
+        h.coordinator.sendText("and another")  // queued during the turn: same brain
+        #expect(h.b.sent == ["write a note", "and another"])
+        h.b.emit(.textDelta("Done."), .turnFinished(isError: false, result: nil),
+                 .textDelta("Again."), .turnFinished(isError: false, result: nil))
+        #expect(await eventually { h.coordinator.messages.last?.text == "Again." && h.coordinator.state == .idle })
+        h.coordinator.sendText("next")
+        #expect(next.sent == ["next"])
+        #expect(h.b.sent == ["write a note", "and another"])
+    }
+
+    @Test func replacedBrainIsReleased() async {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jarvis-coord-\(UUID().uuidString)").appendingPathComponent("chat.json")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        var old: FakeBrain? = FakeBrain()
+        weak let weakOld = old
+        let coordinator = Coordinator(brain: old, speaker: FakeSpeaker(), listener: FakeListener(),
+                                      store: ChatStore(fileURL: url))
+        old = nil
+        #expect(weakOld != nil)
+        coordinator.setBrain(FakeBrain())
+        #expect(weakOld == nil)
+    }
+
+    @Test func setBrainNilShowsSetup() async {
+        let h = Harness(); defer { h.cleanup() }
+        h.coordinator.setBrain(nil)
+        h.coordinator.sendText("hi")
+        #expect(h.coordinator.messages.last?.text.contains("isn't set up") == true)
+        #expect(h.b.sent == [])
+    }
 }

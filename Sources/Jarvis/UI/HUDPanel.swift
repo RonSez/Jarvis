@@ -1,0 +1,132 @@
+import AppKit
+import JarvisCore
+import Observation
+import SwiftUI
+
+/// Small floating readout for voice turns: orb, live transcript, pending question.
+struct HUDView: View {
+    let coordinator: Coordinator
+
+    var body: some View {
+        HStack(spacing: 14) {
+            ReactorOrb(state: coordinator.state).frame(width: 56, height: 56)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(Self.label(coordinator.state)).themeHeader()
+                if let pending = coordinator.pending {
+                    Text(pending.summary + " — yes or no?")
+                        .foregroundStyle(Theme.danger)
+                        .lineLimit(2)
+                } else if !coordinator.partialTranscript.isEmpty {
+                    Text(coordinator.partialTranscript)
+                        .foregroundStyle(Theme.text)
+                        .lineLimit(2)
+                        .truncationMode(.head)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(14)
+        .frame(width: HUDPanel.size.width, height: HUDPanel.size.height)
+        .background(Theme.background.opacity(0.92), in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Theme.accentDim, lineWidth: 1))
+        .preferredColorScheme(.dark)
+    }
+
+    static func label(_ state: JarvisState) -> String {
+        switch state {
+        case .idle: "Standing by"
+        case .listening: "Listening"
+        case .thinking: "Thinking"
+        case .speaking: "Speaking"
+        }
+    }
+}
+
+/// Borderless, non-activating panel that never takes focus or clicks.
+final class HUDPanel: NSPanel {
+    static let size = CGSize(width: 420, height: 92)
+
+    init(coordinator: Coordinator) {
+        super.init(contentRect: CGRect(origin: .zero, size: Self.size),
+                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        level = .statusBar
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        ignoresMouseEvents = true
+        hidesOnDeactivate = false
+        isReleasedWhenClosed = false
+        contentView = NSHostingView(rootView: HUDView(coordinator: coordinator))
+    }
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    /// Centers the panel near the top of the screen that has the mouse.
+    func placeOnMouseScreen() {
+        let mouse = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main else { return }
+        let area = screen.visibleFrame
+        setFrameOrigin(CGPoint(x: area.midX - Self.size.width / 2, y: area.maxY - Self.size.height - 24))
+    }
+}
+
+/// Shows the HUD while a voice turn is active and fades it out 1.5 s after Jarvis goes idle.
+@MainActor
+final class HUDController {
+    private let coordinator: Coordinator
+    private let panel: HUDPanel
+    private var hideTask: Task<Void, Never>?
+    private var shown = false
+
+    init(coordinator: Coordinator) {
+        self.coordinator = coordinator
+        panel = HUDPanel(coordinator: coordinator)
+        observe()
+    }
+
+    private func observe() {
+        withObservationTracking {
+            update()
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.observe() }
+        }
+    }
+
+    private func update() {
+        let active = coordinator.state != .idle && coordinator.isVoiceTurn
+        if active {
+            hideTask?.cancel()
+            hideTask = nil
+            show()
+        } else if shown, hideTask == nil {
+            hideTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(1.5))
+                guard !Task.isCancelled else { return }
+                self?.fadeOut()
+            }
+        }
+    }
+
+    private func show() {
+        if !shown {
+            shown = true
+            panel.placeOnMouseScreen()
+            panel.alphaValue = 0
+        }
+        panel.orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { $0.duration = 0.15; panel.animator().alphaValue = 1 }
+    }
+
+    private func fadeOut() {
+        hideTask = nil
+        shown = false
+        NSAnimationContext.runAnimationGroup({ $0.duration = 0.4; panel.animator().alphaValue = 0 }) { [weak self] in
+            Task { @MainActor in
+                guard let self, !self.shown else { return }
+                self.panel.orderOut(nil)
+            }
+        }
+    }
+}

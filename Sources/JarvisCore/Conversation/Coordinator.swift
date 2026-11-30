@@ -37,15 +37,24 @@ public final class Coordinator {
         "/login", "not logged in", "log in", "invalid api key", "authentication_error", "authentication failed",
     ]
 
-    private let brain: Brain?
-    private let speaker: Speaker
+    /// True while push-to-talk is held or the current (or just-finished, still speaking) turn is a
+    /// voice turn. The HUD shows only for these.
+    public var isVoiceTurn: Bool { recording || turnIsVoice }
+
+    @ObservationIgnored private var brain: Brain?
+    @ObservationIgnored private var speaker: Speaker
     private let listener: Listener
     private let store: ChatStore
 
-    @ObservationIgnored private var recording = false
+    private var recording = false
     @ObservationIgnored private var listenID = 0
     @ObservationIgnored private var turnActive = false
-    @ObservationIgnored private var turnIsVoice = false
+    private var turnIsVoice = false
+    /// Settings changes made mid-turn, applied when the next turn starts.
+    @ObservationIgnored private var nextBrain: Brain??
+    @ObservationIgnored private var nextSpeaker: Speaker?
+    /// Bumped on every brain swap; events from a replaced brain's stream are ignored.
+    @ObservationIgnored private var brainGeneration = 0
     @ObservationIgnored private var queuedVoice: [Bool] = []
     @ObservationIgnored private var splitter = SentenceSplitter()
     @ObservationIgnored private var replyID: UUID?
@@ -58,12 +67,72 @@ public final class Coordinator {
         self.listener = listener
         self.store = store
         messages = store.load()
+        attach(speaker)
+        consumeEvents(of: brain)
+    }
+
+    // MARK: Settings
+
+    /// Replaces the voice. Applies now if idle, otherwise when the next turn starts.
+    public func setSpeaker(_ newSpeaker: Speaker) {
+        if state == .idle {
+            nextSpeaker = nil
+            swapSpeaker(newSpeaker)
+        } else {
+            nextSpeaker = newSpeaker
+        }
+    }
+
+    /// Replaces the brain (e.g. a different model). Applies now if idle, otherwise when the next turn starts.
+    public func setBrain(_ newBrain: Brain?) {
+        if state == .idle && queuedVoice.isEmpty {
+            nextBrain = nil
+            swapBrain(newBrain)
+        } else {
+            nextBrain = .some(newBrain)
+        }
+    }
+
+    private func attach(_ speaker: Speaker) {
         speaker.onIdle = { [weak self] in self?.updateState() }
-        if let events = brain?.events {
-            // The one long-lived consumer of the brain's stream; never cancelled.
-            Task { [weak self] in
-                for await event in events { self?.handle(event) }
+    }
+
+    private func swapSpeaker(_ newSpeaker: Speaker) {
+        speaker.stopAll()
+        speaker.onIdle = nil
+        speaker = newSpeaker
+        attach(newSpeaker)
+        updateState()
+    }
+
+    private func swapBrain(_ newBrain: Brain?) {
+        brain = newBrain
+        consumeEvents(of: newBrain)
+    }
+
+    /// Starts the one long-lived consumer of a brain's stream; never cancelled. It captures only the
+    /// stream, so it ends when the brain is released and finishes its stream.
+    private func consumeEvents(of brain: Brain?) {
+        brainGeneration += 1
+        guard let events = brain?.events else { return }
+        let generation = brainGeneration
+        Task { [weak self] in
+            for await event in events {
+                guard let self else { return }
+                if self.brainGeneration == generation { self.handle(event) }
             }
+        }
+    }
+
+    /// Applies settings changes deferred while a turn was running.
+    private func applyDeferredSettings() {
+        if let newSpeaker = nextSpeaker {
+            nextSpeaker = nil
+            swapSpeaker(newSpeaker)
+        }
+        if let newBrain = nextBrain {
+            nextBrain = nil
+            swapBrain(newBrain)
         }
     }
 
@@ -149,6 +218,7 @@ public final class Coordinator {
     // MARK: Turns
 
     private func send(_ text: String, voice: Bool) {
+        if !turnActive && queuedVoice.isEmpty { applyDeferredSettings() }
         guard let brain else { return systemMessage(Self.setupLine, speak: voice) }
         do {
             try brain.send(text)
